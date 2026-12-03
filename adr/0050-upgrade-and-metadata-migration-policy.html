@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0050. Upgrade and metadata-migration policy: a store-wide format epoch, expand → switch → contract across releases, metadata writers fenced by their keep-alive, and engine upgrades kept separate from format changes — Wyrd</title>
+<meta name="description" content="Wyrd has no release yet , so nothing in production has to be migrated today. The first time a production cluster runs, that changes for good. A production cluster is many proces...">
+<meta property="og:title" content="0050. Upgrade and metadata-migration policy: a store-wide format epoch, expand → switch → contract across releases, metadata writers fenced by their keep-alive, and engine upgrades kept separate from format changes — Wyrd">
+<meta property="og:description" content="Wyrd has no release yet , so nothing in production has to be migrated today. The first time a production cluster runs, that changes for good. A production cluster is many proces...">
+<meta property="og:type" content="article">
+<meta property="og:image" content="https://getwyrd.dev/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Wyrd — distributed file storage with atomic writes">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Spectral:wght@300;400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#211e1a">
+</head>
+<body>
+
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand"><a href="/"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><polygon class="lz-outer" points="24,3 45,24 24,45 3,24"/><polygon class="lz-inner" points="24,14 34,24 24,34 14,24"/></svg>Wyrd</a></div>
+    <nav class="topnav" aria-label="primary">
+      <a href="/governance.html">governance</a>
+      <a href="/architecture/">architecture</a>
+      <a href="/adr/">decisions</a>
+      <a href="https://github.com/getwyrd/wyrd">github</a>
+    </nav>
+  </header>
+</div>
+
+<!-- DOC_HEADER: doc-class + optional status/meta line. render_site.py emits the
+     whole block, or nothing when there is neither a class label nor meta. -->
+<div class="wrap">
+  <header class="doc-header">
+    <p class="doc-class">Architecture Decision Record</p>
+    <p class="doc-meta">Status: Proposed · 02.12.2026 21:41</p>
+  </header>
+</div>
+
+<div class="wrap">
+  <main>
+    <!-- CONTENT: rendered Markdown body (includes its own <h1>). -->
+    <article class="prose">
+<h1>0050. Upgrade and metadata-migration policy: a store-wide format epoch, expand → switch → contract across releases, metadata writers fenced by their keep-alive, and engine upgrades kept separate from format changes</h1>
+<h2>Context</h2>
+<p>Wyrd has no release yet (<code>version = &quot;0.0.0&quot;</code>), so nothing in production has to be migrated today. The first time a production cluster runs, that changes for good. A production cluster is many processes sharing one distributed <code>MetadataStore</code> on FoundationDB (ADR-0042). Upgrading it means replacing those processes one at a time while the cluster serves traffic. For some period, two releases of Wyrd read and write the same metadata. This ADR sets the rules for that period before the first release, while they are still cheap to adopt.</p>
+<p>Only some processes touch the metadata store. The <strong>gateways</strong> (<code>wyrd s3</code>, <code>put</code>, <code>mpu</code>) and the <strong>custodian</strong> read and commit metadata. <strong>D servers</strong> never open a <code>MetadataStore</code>: they hold fragments, whose format the chunk format versions on its own.</p>
+<p>Four things can change across an upgrade, and each has its own versioning:</p>
+<ol>
+<li><strong>The on-disk chunk/fragment format.</strong> It is already covered. ADR-0002 makes it spec-first. ADR-0019 gives every fragment a magic and a <code>format_version</code>, and ADR-0008/ADR-0042 record the durability scheme per chunk so that mixed-era data stays readable. This ADR changes none of that.</li>
+<li><strong>The wire protocols</strong> between components (<code>wyrd.v0</code> protobuf, ADR-0002). They are implementation-first and versioned by package.</li>
+<li><strong>The logical metadata format.</strong> This covers the keys and JSON records that <code>crates/core/src/metadata.rs</code> and <code>multipart.rs</code> keep in the <code>MetadataStore</code>: inodes, dirents, the pending, orphan, desired-state and retirement ledgers, buckets and multipart records. Nothing versions it today. Records carry no version number. Changes so far have been absorbed by tolerant readers (the three-shape orphan mark, <code>#[serde(default)]</code> fields, ADR-0040's identity fallback). Record types also disagree on unknown fields: some are closed (<code>deny_unknown_fields</code>) and some are open. In a fleet running two releases, each kind fails differently. An older binary faults on a closed record that carries a newer field. An older binary reads an open record, rewrites it and silently drops the newer field. The second is silent metadata loss.</li>
+<li><strong>The storage engine underneath the <code>MetadataStore</code>.</strong> That means the FoundationDB cluster and client version (<code>fdb-7_3</code>, API 730) in production, and the <code>redb</code> library in the embedded profile (ADR-0014).</li>
+</ol>
+<p>The project has already solved one-off migrations three times without a general rule:</p>
+<ul>
+<li>the backfill custodian pass (#350, <code>crates/custodian/src/backfill.rs</code>). It rewrites old records through version-conditional commits and publishes the remaining population.</li>
+<li>the durable completion marker and the gate that waits for it before a routing switch (#1014, proposal 0016).</li>
+<li>ADR-0040 decision 6's removal gate (#363). It foresees &quot;a metadata format-version bump&quot; without defining one.</li>
+</ul>
+<p>This ADR defines that version and the procedure around it.</p>
+<p>The hard case in any such procedure is a process that started before a format switch and does not notice it. That can be a gateway cut off by a network partition, paused by the runtime, or on a suspended VM. It keeps writing the old format after the rest of the fleet has moved on. If nothing stops it, a later release that no longer reads the old format cannot read those records. Checking the epoch inside every metadata commit would stop it, but at a cost on every write: an extra read of one key that every commit touches (a read hotspot on FoundationDB), and a change of every blind commit into a conditional one, which today have different retry and conflict semantics in <code>metadata-fdb</code>. D servers already solve the same problem a cheaper way. They hold an etcd keep-alive (<code>Coordination::register</code>/<code>renew</code>), and a D server that cannot renew it stops serving on its own (<code>crates/server/src/dserver.rs</code>, &quot;lease lost; stop serving&quot;). This ADR applies that pattern to the processes that read and write metadata, and counts its time bounds in FoundationDB versions rather than on each machine's clock.</p>
+<h2>Decision</h2>
+<h3>1. A store-wide metadata format record</h3>
+<p>The metadata format is described by one record under the reserved key <code>meta:format</code>. The key is distinct from ADR-0015's <code>meta:version</code> fence, which keeps its meaning. The record holds:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>epoch</code></td>
+<td>the format epoch in force from <code>activation</code> on</td>
+</tr>
+<tr>
+<td><code>previous</code></td>
+<td>the format epoch in force before <code>activation</code></td>
+</tr>
+<tr>
+<td><code>activation</code></td>
+<td>the FoundationDB version at which <code>epoch</code> takes over from <code>previous</code></td>
+</tr>
+<tr>
+<td><code>floor</code></td>
+<td>the oldest epoch that may still exist in the store</td>
+</tr>
+<tr>
+<td><code>newest</code></td>
+<td>the newest epoch that has ever been switched to; never lowered</td>
+</tr>
+<tr>
+<td><code>generation</code></td>
+<td>a counter that every switch and every retreat raises by one</td>
+</tr>
+<tr>
+<td><code>lease</code></td>
+<td>the keep-alive length L, in FoundationDB versions (decision 2)</td>
+</tr>
+<tr>
+<td><code>w</code></td>
+<td>the write-transaction lifetime W the fence relies on, in FoundationDB versions, as established on the deployed cluster (decision 2)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>The record is written when a store is created.</strong> The initial record sets <code>epoch</code>, <code>previous</code>, <code>floor</code> and <code>newest</code> to the creating release's <code>FORMAT_MAX</code>, the newest epoch it writes, which is safe because an empty store holds no records of any other epoch; it sets <code>generation</code> and <code>activation</code> to 0. The first production release writes epoch 0, the format Wyrd writes today, so its stores start at epoch 0. The record also gets <code>lease</code> at its default and <code>w</code> at the bound established for the cluster (decision 2); an embedded store, which has no such bound, records the default and never uses it. A process that finds no <code>meta:format</code> runs the <strong>bootstrap transaction</strong>: one transaction that reads <code>meta:format</code> and the first key of the rest of the keyspace, and creates the record only if both are absent. Doing both in one transaction makes the emptiness check and the insert atomic. In a store that holds other metadata, a missing record is a typed fault and the process refuses to run: an incomplete restore could otherwise make records of a newer epoch look like epoch 0. A missing record is never taken as proof of compatibility. There is no command to stamp an existing store after the fact, because nothing could prove that a writer from before this policy, which ignores the record, has stopped. Stores from before the first production release are discarded instead, as decision 7 allows.</p>
+<p>Every Wyrd binary declares two constants, <code>FORMAT_MIN</code> and <code>FORMAT_MAX</code>, and MUST be able to both read and write every epoch from <code>FORMAT_MIN</code> to <code>FORMAT_MAX</code>. A release that drops an epoch's encoder raises <code>FORMAT_MIN</code> past it, even if it keeps the decoder for other uses, such as the custodian's converter.</p>
+<ul>
+<li><strong>Startup.</strong> A binary MUST read <code>meta:format</code> and MUST refuse to run unless it can read every epoch that may exist in the store, that is unless <code>FORMAT_MIN &lt;= floor</code> and <code>newest &lt;= FORMAT_MAX</code>. The refusal is a typed startup error that names the values. One rule covers both directions: an old binary is refused once a switch has made <code>newest</code> too new for it, and a new binary that dropped an old decoder is refused while <code>floor</code> says old records may remain.</li>
+<li><strong>The record is validated before it is trusted.</strong> Startup and every renewal MUST check the record's invariants: <code>floor &lt;= epoch &lt;= newest</code>, <code>previous &lt;= newest</code>, <code>lease &gt; 0</code>, <code>w &gt; 0</code>, and, while a switch is pending, <code>floor &lt;= previous</code>. A record that violates them, for example one restored from an inconsistent backup, is a typed decode fault: the process refuses to run and nothing it says is used as a compatibility input (ADR-0045).</li>
+<li><strong>Writes follow the record, not the binary.</strong> A transaction writes the epoch the record requires at its read version: <code>previous</code> below <code>activation</code>, <code>epoch</code> from <code>activation</code> on. A release that can write epoch N+1 keeps writing N until the store is switched and the switch has taken effect.</li>
+</ul>
+<p><strong>Any change that an older reader could misread or lose is a format change and needs an epoch.</strong> That includes adding a field. On an open record, an older writer drops the new field when it rewrites the record. On a closed record, an older reader faults on it. A field MAY be added without an epoch only to an <strong>open</strong> record type (never to a closed one, whose older readers reject it), only if losing it is harmless by design, and only if the pull request shows, with tests against the decoder of <strong>every release that decision 1 still lets run against such a store</strong> (the whole supported upgrade and rollback window, not only the previous release), that each of them accepts the new bytes and that an update by each of them, including its compare-and-set on the bytes it read, still succeeds. Otherwise the field needs an epoch.</p>
+<p><strong>Every record must say which format it is in.</strong> The store-wide epoch says what to <em>write</em>; it cannot say how to <em>read</em> one record, because old and new records coexist until the backfill finishes. A format change MUST therefore make the old and new encodings of each record type distinguishable from the bytes alone: by a different shape or a discriminator field. A format change MUST NOT move a record to a different key: the fence and the backfill work on values, and a record split across an old and a new key could be deleted under one key and survive under the other. A change of key is a new record type, with its own design for lookups, updates and deletes during the migration. It MUST NOT give bytes that are valid in both formats a different meaning, for example by changing the unit of a numeric field in place. A record that matches neither format is a typed read fault and, for maintenance loops, NEEDS-HUMAN (ADR-0045).</p>
+<h3>2. Metadata readers and writers are fenced by their keep-alive</h3>
+<p>Every process that opens the <code>MetadataStore</code> (gateways, the custodian, and one-shot commands such as <code>wyrd mpu abort</code>) holds a <strong>keep-alive</strong> in the coordination registry, as D servers already do. Its value names the process's release, its <code>FORMAT_MIN</code> and <code>FORMAT_MAX</code>, and the generation of the format record it last read.</p>
+<ul>
+<li>
+<p><strong>One clock: FoundationDB's version.</strong> Every time bound in this ADR is counted in FoundationDB versions, never on a machine's own clock. Versions advance at about 1,000,000 per second and can jump forward during a recovery. A process that is suspended, paused or partitioned does not see versions advance while it is stopped, but the version it next obtains from the cluster has. That makes the fence independent of local clock rate, suspend and drift, and it is the single clock source for this lifecycle that ADR-0009 asks for. A jump only shortens leases, so it can cost availability but never safety.</p>
+</li>
+<li>
+<p><strong>Renewal.</strong> Every renewal first reads <code>meta:format</code> in a FoundationDB transaction at some read version V_r, and then renews the coordination keep-alive. A renewal counts only if the keep-alive renewal succeeds <strong>after</strong> that read; the lease stays anchored at V_r. In the other order, a process could renew coordination, pause past its registration's expiry, and then grant itself a fresh lease from a new read without ever reaching coordination again. The lease it grants covers transactions whose read version is below <strong>V_r + L</strong>. It is anchored at the version where the record was read, not at the moment the result arrives, so a renewal result that arrives late cannot extend the lease. If the record now names epochs outside the process's range (decision 1), the process stops serving and exits with the typed startup error.</p>
+</li>
+<li>
+<p><strong>L is cluster-wide.</strong> The lease length is the <code>lease</code> field of the format record, not a per-process setting, so the switch can rely on the longest lease any process may hold. The default is 300,000,000 versions (about 5 minutes), renewed about every 60,000,000 (about 1 minute). It changes only as part of a switch (decision 3), which computes its activation with the larger of the old and the new value. Because no switch may start while an earlier one is pending, every lease granted under an older, longer value has expired before the next switch can rely on a shorter one.</p>
+</li>
+<li>
+<p><strong>The checks run after the transaction has its read version.</strong> For every metadata transaction, reads and commits alike, and again for every retry, the <code>MetadataStore</code> implementation MUST first obtain the transaction's read version V, then check, against the format record the process last read:</p>
+<ol>
+<li>the lease is valid for this transaction: <code>V_r &lt;= V &lt; V_r + L</code>, where V_r, L and the format record used by the next checks all come from the <strong>same</strong> renewal. A transaction whose read version predates the renewal the process now holds is rejected and retried, so it cannot be judged against a format record installed after its snapshot was taken;</li>
+<li>for a commit, the batch was encoded in the epoch the record requires at V. Every <code>WriteBatch</code> carries the epoch it was encoded in, so a batch built before a switch cannot be committed after it. The tag must be true of <strong>every value the batch puts</strong>: a path that copies stored bytes into a new key, such as <code>rename</code> copying a dirent, MUST decode them and re-encode them in the batch's epoch. It MAY keep the original bytes in its preconditions, because a precondition compares, and never writes. Conversely, every precondition MUST compare the <strong>exact bytes it read</strong>, never a re-encoding of them: after activation a writer may replace an epoch-N value with an epoch-N+1 one, and a precondition re-encoded in N+1 would fail although nobody changed the record;</li>
+<li>while a switch is pending (<code>previous ≠ epoch</code> and V below <code>activation</code>), a commit of epoch <code>previous</code> needs V below <code>activation − W</code>, where W is FoundationDB's write-transaction lifetime (below). A commit with a read version in <code>[activation − W, activation)</code> is held back and retried, re-encoded, once V reaches <code>activation</code>. When no switch is pending, including in a store that has never been switched, this check does not apply.</li>
+</ol>
+<p>If a check fails, the transaction is abandoned without reading or committing, and the caller renews or re-encodes. A pause before the checks is harmless, because the checks use the read version obtained after it. A pause after them is bounded by W.</p>
+<p><strong>Two transactions are exempt</strong>, because they are what makes a lease possible: the read of <code>meta:format</code> at startup and at every renewal, and the bootstrap transaction of decision 1. They touch only what decision 1 says, and nothing read in them is used for any other metadata request. Every other metadata transaction stays fenced until a renewal has succeeded.</p>
+</li>
+<li>
+<p><strong>What FoundationDB must guarantee.</strong> Two properties carry the safety argument, and the conformance suite MUST pin both, so that a change of FoundationDB version or configuration cannot silently remove them: a commit is refused when its commit version exceeds its read version by more than <strong>W</strong> (FoundationDB's write-transaction lifetime, <code>MAX_WRITE_TRANSACTION_LIFE_VERSIONS</code>, 5,000,000 versions today, about 5 seconds), and a read at version R observes every commit at or below R. The first property has to hold for blind commits too. The <code>MetadataStore</code> adapter MUST keep every commit subject to FoundationDB's age check: it MUST NOT use <code>CAUSAL_WRITE_RISKY</code> or any other option that removes the transaction's own conflict range, and the conformance pin MUST drive the production blind-commit path, not only conditional commits.</p>
+</li>
+<li>
+<p><strong>W is a configuration requirement on the deployed cluster.</strong> FoundationDB's limit is a server configuration value (<code>MAX_WRITE_TRANSACTION_LIFE_VERSIONS</code>), and a production cluster could be configured with a larger one than the conformance cluster. Only the configuration can bound it from above: a probe that FoundationDB refuses as too old shows only that the probe was older than the real limit, not that the limit is at most W. So the FoundationDB deployment MUST run with that value no larger than W, Wyrd's own FoundationDB image and deployment templates MUST pin it, and W is a field of the format record. Before committing a switch, the switch command MUST confirm the configured value from the cluster's own configuration, or, where the cluster does not expose it, require an explicit operator statement that it is no larger than W; otherwise it refuses. It also runs a probe as a sanity check: a commit whose read version is well past W old must be refused. The custodian repeats the confirmation before it raises <code>floor</code> (decision 3), and reports NEEDS-HUMAN instead of raising it if the confirmation fails. Changing FoundationDB's configuration while a switch is pending is not supported. All of this applies to FoundationDB only; the embedded profile orders commits and switches through redb's write transactions and has no W.</p>
+</li>
+<li>
+<p><strong>Cost.</strong> Every check is a comparison in memory against values the process already holds. Every transaction needs a read version anyway; a blind commit obtains it one step earlier than today, with no extra key read. Blind and conditional commits keep their current conflict and retry semantics.</p>
+</li>
+<li>
+<p><strong>A process that cannot renew stops by itself.</strong> Once its lease has run out, every metadata transaction it starts fails check 1, so it stops serving metadata requests, reads and writes alike, until it renews again. Nobody has to reach it to tell it so.</p>
+</li>
+<li>
+<p><strong>TiKV</strong> has neither FoundationDB's version clock nor redb's single process, so this fence does not apply to it. On TiKV (ADR-0042's ranked fallback, not a production backend today) a format switch is supported <strong>offline only</strong>: the operator stops every process that opens the store, the switch takes effect immediately, the backfill runs to completion, and only then do processes start again. A switch command run against TiKV MUST refuse while any process is registered. A safe online protocol for TiKV needs its own decision if TiKV is ever adopted.</p>
+</li>
+<li>
+<p><strong>The embedded profile</strong> needs no lease. A redb store is one file held under an exclusive lock by one process (ADR-0014), so no other process can read or write it, and its in-memory coordination backend always renews. Its switch is immediate (<code>activation</code> is the switch itself). Because concurrent work inside that one process can still race a switch, an embedded commit MUST check its batch's epoch against <code>meta:format</code> read <strong>inside the same redb write transaction</strong>. redb serializes write transactions, so the check and the switch are ordered, and the read is local.</p>
+</li>
+</ul>
+<p>The gateways' existing node registration (<code>announce</code>, a one-hour lease that is not renewed) is replaced by this keep-alive.</p>
+<h3>3. Expand → switch → contract</h3>
+<p>A format change from epoch N to N+1 spans at least two releases and has one operator action between them.</p>
+<ol>
+<li><strong>Expand (release A).</strong> Release A reads both N and N+1 and writes N (<code>FORMAT_MIN = N</code>, <code>FORMAT_MAX = N+1</code>). It is rolled out the normal way, while older releases are still running. Rolling back to the previous release is safe, because nothing in N+1 has been written.</li>
+<li><strong>Switch (operator action).</strong> The operator commits a new format record: <code>previous = N</code>, <code>epoch = N+1</code>, <code>newest = max(newest, N+1)</code>, the generation raised by one, and <strong><code>activation = V_s + L + 2W + M</code></strong>, where V_s is the switch transaction's own read version and M a safety margin. The commit is conditional on the generation it read, and the command MUST refuse it in three cases:
+<ul>
+<li><strong>an earlier switch or retreat is still pending</strong>, that is V_s is below the current <code>activation</code>. One transition at a time keeps every lease, schedule and <code>previous</code> value unambiguous;</li>
+<li><strong>the previous migration is unfinished</strong>, that is <code>floor</code> is below the current <code>epoch</code>. Otherwise the next completion pass could raise <code>floor</code> past records of an older epoch it was never asked to look for;</li>
+<li><strong>a registered process cannot read N+1</strong>, according to the coordination registry. This check protects availability; the safety of the switch does not depend on it, as the next points show.</li>
+<li><strong>No N write commits at or after <code>activation</code>.</strong> A process that has not yet read the new record holds a lease from a read at V_r, before the switch committed, so below V_s + W. Its transactions have read versions below V_s + W + L, and its commits land below V_s + 2W + L, which is below <code>activation</code>. A process that has read the new record writes N only for read versions below <code>activation − W</code> (check 3), so its N commits land below <code>activation</code> too.</li>
+<li><strong>No N+1 write before <code>activation</code>.</strong> Writers write N+1 only for read versions at or after <code>activation</code>. Every N+1 transaction therefore reads a state that already contains every N write, and no N write can overwrite a record after an N+1 write has touched it. There is no overlap in which the two formats are written side by side, so an N writer can never drop N+1-only data.</li>
+<li><strong>Old binaries cannot slip in.</strong> A binary that cannot read N+1 and starts after the switch committed is refused at startup by <code>newest</code>. One that was already running stops at its next renewal, before <code>activation</code>, and until then it writes N, which is correct.</li>
+<li><strong>Cost.</strong> Commits that would land around the boundary wait for it: for at most about W (5 seconds), once per switch, metadata commits are held and retried. Reads are not held.</li>
+</ul>
+</li>
+<li><strong>Backfill.</strong> From <code>activation</code> on, a custodian pass rewrites every remaining epoch-N record to N+1. It uses version-conditional commits and a resumable cursor, and it publishes the remaining count on the durability telemetry plane (ADR-0011, ADR-0012). This is the pattern <code>backfill.rs</code> already uses.</li>
+<li><strong>Completion.</strong> When a full backfill pass whose read versions are all at or after <code>activation</code> finds no record of any epoch below N+1, and, on FoundationDB, the W confirmation (decision 2) still holds, the custodian raises <code>floor</code> to N+1. On the embedded profile, where the switch takes effect inside redb's serialized write transactions, completion is a full pass after the switch that finds no record of any epoch below N+1. A record the pass cannot classify blocks the raise and is reported as NEEDS-HUMAN (ADR-0045); it never counts as absent. Every N commit has a version below <code>activation</code>, and a read at or after <code>activation</code> observes all of them, so the pass cannot miss one, however late a commit was admitted. The custodian raises <code>floor</code> with a commit conditional on the generation being unchanged since the switch, so a retreat in the meantime makes it fail. This follows #1014's durable completion marker. <code>floor</code> is not tied to one switch: a later switch from N+1 to N+2 leaves it at N+1.</li>
+<li><strong>Contract (release C, a later release).</strong> Release C removes the epoch-N decoder (<code>FORMAT_MIN = N+1</code>). Decision 1's startup rule then refuses it until <code>floor</code> is N+1, which replaces ADR-0040 decision 6's open-ended removal gate with a concrete one.
+<ul>
+<li><strong>Restoring a backup.</strong> A restored snapshot carries <code>meta:format</code> as it was when the snapshot was taken, which may be from before release C's switch, or before its backfill completed. Release C refuses such a store, also for the post-restore reconciliation. Before starting the current release on it, operators bring it forward with a <strong>recovery release</strong> whose range covers the snapshot's <code>floor..=newest</code> and the epochs still to come: they run the reconciliation, finish any migration the snapshot left pending, and then replay each later switch with its backfill and completion, in order, until <code>floor</code> reaches the current release's <code>FORMAT_MIN</code>. Operators MUST keep such recovery releases for as long as such snapshots can be restored, and every contract release's notes MUST say which recovery release covers which snapshots.</li>
+<li><strong>The custodian keeps the N → N+1 converter.</strong> If an epoch-N record appears after the contract anyway, the request path answers with a typed read fault, and the custodian converts the record and reports it as NEEDS-HUMAN (ADR-0045). A violated assumption then costs a visible fault, not a lost record.</li>
+</ul>
+</li>
+</ol>
+<p><strong>Retreat</strong> (<code>N+1 → N</code>) is a switch in the other direction, by the same rules and with its own <code>activation</code>; in particular it is refused while the forward switch is still pending, so it can never replace a schedule some processes are already following. Once the forward switch has activated, a retreat MAY interrupt its backfill: the unfinished-migration rule applies to forward switches only, because a retreat writes an epoch the store already holds. It leaves <code>newest</code> unchanged and lowers <code>floor</code> to N in the same commit, because N records may be written again. It is allowed only under two conditions:</p>
+<ul>
+<li>The pull request that introduced N+1 declared the change <strong>reversible</strong>: every N+1 record can be re-encoded in N without loss. Otherwise N writers would drop N+1-only data, and retreat is not offered for that change.</li>
+<li>Every registered process can read and write N. This is checked against each process's <code>FORMAT_MIN</code> and <code>FORMAT_MAX</code>, which by decision 1 cover writing as well as reading, not against its release: a release-C process cannot read N and would stop.</li>
+</ul>
+<p>Retreat restores writing N, not running binaries older than release A. Records already written in N+1 remain, <code>newest</code> stays at N+1, and decision 1 keeps refusing binaries that cannot read them. Rolling back binaries past release A after a switch therefore remains impossible by construction. That is the intended one-way door. It is moved to the switch, an explicit operator act, instead of happening implicitly during a binary rollout.</p>
+<h3>4. Mixed-release fleets</h3>
+<ul>
+<li>Any two <strong>adjacent</strong> releases MUST interoperate over the wire, always. Over metadata they MUST interoperate during a rollout before the switch that makes their formats incompatible. After that switch, decision 1 decides which binaries may run, and an older release is refused even after a retreat. No rollout order between gateways, D servers and the custodian is assumed.</li>
+<li>A release names the oldest release it can be upgraded from, and the release notes say so. An operator MUST NOT skip a release that carries an expand or contract step.</li>
+<li>Maintenance loops follow ADR-0045: a record a binary cannot classify is skipped, surfaced as NEEDS-HUMAN and never rewritten. With decisions 1 and 2 in place, that case means corruption, not a newer release.</li>
+<li>Wire changes follow the same adjacency rule: a release keeps serving the previous release's messages. The detailed protobuf evolution rules (a <code>wyrd.v1</code> package, reserved field numbers) are left to the wire protocols' own documentation.</li>
+</ul>
+<h3>5. Engine upgrades are separate from format changes</h3>
+<p>An upgrade of the storage engine MUST NOT be bundled with a metadata format change in the same release. Each is rolled out and rolled back on its own.</p>
+<ul>
+<li><strong>FoundationDB.</strong> A cluster upgrade follows FoundationDB's own procedure. Raising the API version the client selects (today 730) is a Wyrd release of its own and is not tied to the cluster upgrade. How the production gateway build stays connected across a cluster version change (FoundationDB's client packaging) is <strong>deferred</strong>: it is decided when the production deployment is prepared, and proven in the #257 battery then.</li>
+<li><strong>redb (embedded profile).</strong> The embedded profile has no production promise (ADR-0014). Each store is one file owned by one process, so an upgrade is offline: stop, replace the binary, start. A pull request that raises redb's <strong>major</strong> version MUST add a test that opens a store written by the previous major and reads every key and value back byte for byte. It MUST also state in its description whether the previous major can still open the file afterwards. #1130 (redb 4 → 5) is the first case.</li>
+<li><strong>Changing backends</strong> (embedded → FoundationDB, or to ADR-0042's ranked fallback) is a data export and import, not an upgrade. It is out of scope here and needs its own decision when it comes up.</li>
+</ul>
+<h3>6. Every format change is proven before it ships</h3>
+<p>The pull request that introduces epoch N+1 MUST ship:</p>
+<ul>
+<li>a <strong>fixture corpus</strong> of epoch-N records, kept under the conformance suite like the chunk format's test vectors (ADR-0002), and read back by every release whose declared range <code>FORMAT_MIN..=FORMAT_MAX</code> contains N;</li>
+<li>a <strong>deterministic-simulation scenario</strong> (ADR-0009) in which release-A writers race the switch and the backfill pass. The simulated FoundationDB store MUST model read versions, the write-transaction lifetime W and version jumps. The scenario MUST include a writer that is partitioned from coordination; a host that is suspended; a renewal whose result arrives late; a batch encoded before the switch and committed after it; a rename that copies a record not yet reached by the backfill; a compare-and-set that reads an epoch-N value and replaces it with an epoch-N+1 one; bootstrap racing bootstrap on an empty store; a transaction whose read version predates the renewal its process holds; pauses at each point of a commit (before the transaction exists, between the read version and the checks, and between the checks and the commit); a commit admitted just before <code>activation</code> whose result becomes visible late; an older binary that starts between the registry check and the switch; a retreat attempted while a switch is pending; a switch attempted while the previous migration is unfinished; and retreats followed by forward switches. It MUST show that no record is lost or misread, that no N write commits at or after <code>activation</code>, and that <code>floor</code> is raised only when nothing in N remains;</li>
+<li>the <strong>conformance run</strong> over every <code>MetadataStore</code> backend.</li>
+</ul>
+<h3>7. Until the first production release</h3>
+<p>Before the first release that declares production support, a format change MAY still be made by discarding stores, provided the release notes say so. Decisions 1 and 2 (the <code>meta:format</code> record, the startup check, and the keep-alive fence for metadata readers and writers) MUST be in place by that first production release, and the store it creates starts at epoch 0. Which release counts as the first production release is <strong>deferred</strong>: it is decided when it is time, alongside the chunk format's v1 trigger (#34, #326).</p>
+<h3>What we reject</h3>
+<ul>
+<li><strong>Checking the epoch inside every commit.</strong> It would stop a stale writer through the database itself, but it costs every write an extra read of one shared key and changes the commit semantics of every blind writer. The keep-alive fence gives the same protection with checks in memory.</li>
+<li><strong>Timing the fence on local clocks.</strong> A local monotonic clock can stop during a host suspend, a renewal can complete late, and FoundationDB's transaction-age limit bounds a commit's version, not when its result becomes visible. Counting every bound in FoundationDB versions removes all three gaps.</li>
+<li><strong>A fence that depends on short leases.</strong> A lease of seconds would stop metadata requests on ordinary network hiccups. A lease of minutes only lengthens a rare migration.</li>
+<li><strong>Per-record version numbers as the gate.</strong> They show what a record <em>is</em>, not whether every binary in the fleet can handle it. A single store-wide epoch makes the switch atomic and checkable. Records still have to be distinguishable for decoding (decision 1), but that decides how to read a record, not who may run.</li>
+<li><strong>Stop-the-world migrations</strong> for the distributed profile. They make an upgrade an outage, and they put the one-way door inside the outage window, where rolling back is hardest.</li>
+<li><strong>Relying on tolerant readers alone.</strong> That is how the open-versus-closed field hazard in the context arose.</li>
+</ul>
+<h2>Consequences</h2>
+<ul>
+<li>An upgrade of a production cluster becomes a rolling binary rollout plus at most one explicit, preflighted operator action, reversible where the change is declared reversible. The one-way step is visible and happens after the new release has run in production.</li>
+<li>The request path costs almost nothing extra in normal operation: a few comparisons in memory once the transaction has its read version, which a blind commit now obtains one step earlier. Each process that opens the metadata store adds one keep-alive renewal and one read of <code>meta:format</code> per renewal interval. Once per switch, metadata commits around the activation version are held for up to about 5 seconds.</li>
+<li>Gateways and the custodian now depend on the coordination registry the way D servers already do. A coordination outage longer than the lease stops their metadata requests. For writes and for reads of object data this changes little, because the same outage already stops D servers. It is a <strong>new</strong> way to fail for metadata-only requests, such as S3 <code>HEAD</code> and <code>ListObjectsV2</code>, which today keep working on a healthy FoundationDB while coordination is down. The safety of the fence does not depend on coordination, because every bound is counted in FoundationDB versions. Requiring the coordination renewal is a choice for one keep-alive per process, and it could later be relaxed for reads without weakening the fence.</li>
+<li>Safety against a stale reader or writer rests on two FoundationDB guarantees, not on any machine's clock: a commit lands within W versions of its read version, and a read at version R observes every commit at or below R. The conformance suite pins both, and the simulation scenario exercises the paths around them. If an assumption breaks anyway, the converter kept in the custodian turns the damage into a reported fault instead of a lost record.</li>
+<li>A format change costs at least two releases, a backfill, and a wait of about one lease (L + 2W + M versions) between the switch and its activation. Changes that are harmless to lose avoid that cost, but have to say why. Each format change also has to declare whether it is reversible.</li>
+<li>Existing one-off mechanisms are generalised rather than replaced. The #350 backfill pass, #1014's completion marker and ADR-0040 decision 6's removal gate (#363) become instances of decision 3. This ADR refines ADR-0040 decision 6 and ADR-0045. It supersedes neither.</li>
+<li>The chunk format (ADR-0002, ADR-0019) is unaffected. Fragments remain self-describing and readable across eras.</li>
+<li>Deferred by decision, not left open: which release is the first production release (decision 7), and how the FoundationDB client is packaged across cluster upgrades (decision 5).</li>
+<li>Follow-on work: implement decisions 1 and 2 (the format record, the startup check, the version-anchored keep-alive for gateways and the custodian replacing <code>announce</code>, and the epoch carried by every <code>WriteBatch</code>) with their simulation scenario; teach the simulated FoundationDB store read versions, W and version jumps; add the conformance pins for W and for read visibility; add the fixture corpus home in the conformance suite; complete #1130 under decision 5.</li>
+</ul>
+
+    </article>
+  </main>
+</div>
+
+<div class="wrap">
+  <footer>
+    <div class="foot-row">
+      <nav class="foot-links" aria-label="footer">
+        <a href="https://github.com/getwyrd/wyrd">github</a>
+        <a href="/architecture/">architecture</a>
+        <a href="/adr/">decisions</a>
+        <a href="/references.html">prior art</a>
+        <a href="/name.html">the name</a>
+      </nav>
+      <div class="foot-meta">Apache-2.0 · built in Rust</div>
+    </div>
+  </footer>
+</div>
+
+<!-- SCRIPTS: render_site.py injects the Mermaid include only on pages that
+     contain a diagram; empty otherwise. -->
+
+</body>
+</html>

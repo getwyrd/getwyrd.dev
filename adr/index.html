@@ -330,6 +330,11 @@ frontmatter, and both sides of every supersession agree. Run
 <td>Pinned advisory database: the PR gate audits a RustSec database commit recorded as the <code>.github/advisory-db</code> submodule, Dependabot moves it daily, and release and a daily run on <code>main</code> audit the newest one (#986)</td>
 <td>Proposed</td>
 </tr>
+<tr>
+<td><a href="/adr/0050-upgrade-and-metadata-migration-policy.html">0050</a></td>
+<td>Upgrade and metadata-migration policy: a store-wide format epoch (<code>meta:format</code>), expand → switch → contract across releases with a preflighted, reversible operator switch and a custodian backfill, metadata writers (gateways, custodian) fenced by an etcd keep-alive instead of a per-commit check, and engine upgrades (FoundationDB, redb) kept separate from format changes (#1134)</td>
+<td>Proposed</td>
+</tr>
 </tbody>
 </table>
 <h2>Why not ... ?</h2>
