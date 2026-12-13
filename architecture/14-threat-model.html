@@ -300,6 +300,11 @@ adversary, section 8.6).</p>
 <td>backups must not depend on the system they back up; the recursion bottoms out in independent storage</td>
 <td>section 8.2</td>
 </tr>
+<tr>
+<td>Multipart publication from a restored metadata image (an upload the image still holds published over bytes GC reclaimed after the image was taken)</td>
+<td>the deployment order: the post-restore pass (<code>wyrd custodian --reconcile-after-restore</code>) runs and completes before any gateway is re-enabled; in depth, the S3 front door refuses every multipart verb while the restore-fence record names a pass that has not completed, and on a record it cannot read</td>
+<td>proposal 0016, section 6.5</td>
+</tr>
 </tbody>
 </table>
 <h2>14.6 Abuse-case tests</h2>
@@ -398,6 +403,12 @@ section 13; &quot;DST&quot; is Tier 0, the correctness authority.</p>
 <td>0</td>
 <td>M0 →</td>
 </tr>
+<tr>
+<td>Multipart publication from a restored image</td>
+<td>the S3 front door's restore gate: a record naming an unfinished pass, one that does not decode and a failed read of it each refuse all six multipart verbs; a complete or absent record serves them (<code>s3_multipart_complete</code>)</td>
+<td>0</td>
+<td>M4</td>
+</tr>
 </tbody>
 </table>
 <h2>14.8 Residual and accepted risks</h2>
@@ -413,6 +424,12 @@ half-done; correctness outranks admission (section 8.9).</li>
 <li><strong>Single-provider operator trust</strong> — operators are trusted within the provider (no
 cross-operator verify-everything, ADR-0005); insider risk is bounded by the append-only
 audit log and envelope encryption (the operator cannot read a tenant's directory).</li>
+<li><strong>Restore order is the operator's</strong> — a restore rewinds the restore-fence record with the rest
+of the image, so until the post-restore pass starts it reads complete or absent, as it does
+once the pass has finished. No gateway can tell the two apart; keeping multipart off a
+restored image rests on the deployment order (section 6.5), and the gate catches only a
+gateway brought up while a pass runs or after one stopped short. A signal scoped to the
+restore itself would close this; none exists today.</li>
 <li><strong>Issue text sent to the model provider</strong> — the triage bot sends each issue's title and
 description to Anthropic's API. The text is already public; a secret a reporter pasted is
 the residual exposure, and the bot asks for it to be rotated (ADR-0048).</li>
