@@ -305,6 +305,11 @@ adversary, section 8.6).</p>
 <td>the deployment order: the post-restore pass (<code>wyrd custodian --reconcile-after-restore</code>) runs and completes before any gateway is re-enabled; in depth, the S3 front door refuses every multipart verb while the restore-fence record names a pass that has not completed, and on a record it cannot read</td>
 <td>proposal 0016, section 6.5</td>
 </tr>
+<tr>
+<td>A write racing a bucket's deletion (an object or upload published into a bucket after its emptiness check and stranded once the record is gone; a write landing in a later bucket of the same name; a second or stalled delete removing what another delete holds; a fence acquisition that lands after its delete gave up, leaving a bucket that refuses every write)</td>
+<td>the deletion fence <code>bucket-deleting:{name}</code>, taken by a compare-and-set that requires it absent (or, once expired, its exact bytes); every bucket write requires, in its own commit, the record and the creation identity <code>bucket-creation:{name}</code> as read and the fence absent; every later step of a delete requires its own fence's exact bytes; a take whose outcome is unknown is voided through the fence epoch <code>bucket-fence-epoch:{name}</code> before the fence is released</td>
+<td>ADR-0046 decisions 2 and 5, section 6.7</td>
+</tr>
 </tbody>
 </table>
 <h2>14.6 Abuse-case tests</h2>
@@ -406,6 +411,12 @@ section 13; &quot;DST&quot; is Tier 0, the correctness authority.</p>
 <tr>
 <td>Multipart publication from a restored image</td>
 <td>the S3 front door's restore gate: a record naming an unfinished pass, one that does not decode and a failed read of it each refuse all six multipart verbs; a complete or absent record serves them (<code>s3_multipart_complete</code>)</td>
+<td>0</td>
+<td>M4</td>
+</tr>
+<tr>
+<td>A write racing a bucket's deletion</td>
+<td>a writer held before its commit while a delete takes the fence, and one started while a fence stands, publishes or removes nothing; two takes racing for one fence, fresh or expired, land exactly one; a live delete whose fence is taken over completes no later step; a take that lands only after its delete answered leaves no fence; a writer pinned to a deleted bucket never lands in its re-creation, and a delete pinned to it never fences it (<code>s3_bucket_delete</code>); seeded DST of the fence is #1226</td>
 <td>0</td>
 <td>M4</td>
 </tr>
