@@ -168,6 +168,11 @@
 <td>Justified because L2 is small and off the data path; revisit only if it proves a bottleneck</td>
 </tr>
 <tr>
+<td>Late-landing multipart fragments</td>
+<td>The fragment-write deadline <code>W_write</code> bounds when a D server <em>accepts</em> a write, not when its bytes land: a publication can straddle it (<code>WriteEffect::Unknown</code>). A late fragment at a position the reaper's owned-staging walk marked stays evidenced only because GC's fragment-less sweep keeps that walk's marks however old (their event is not a retirement token); so those marks are kept forever over positions no fragment reaches (the <code>orphan:</code> ledger grows without bound), and a late fragment at a position the walk did not mark (an undecodable owned entry, or a placement damaged where the write went), or one a staged re-place rebuilt in place that lands after the sweep removed the mark a later retirement of its part wrote over its position (the session's teardown, a re-upload of its part number, a Complete that leaves it unnamed, or, once a Complete has published it, the object's removal), is unmarked and kept forever. Storage leaks, never data loss (proposal 0016, decisions 4.2 and 5, #975)</td>
+<td>Reclaim by the deadline a fragment carries (#1225)</td>
+</tr>
+<tr>
 <td>Key management as a new failure domain</td>
 <td>Encryption puts the KMS on the read/write path for encrypted tenants; a KMS outage or a lost KEK is catastrophic</td>
 <td>Pluggable <code>KeyService</code>; bounded-lifetime DEK caching; fail closed on KMS loss without losing ciphertext durability; KEK backups independent of the system (ADR-0021)</td>
