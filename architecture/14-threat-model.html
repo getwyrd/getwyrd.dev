@@ -251,6 +251,11 @@ adversary, section 8.6).</p>
 <td>ADR-0022, ADR-0020, ADR-0021</td>
 </tr>
 <tr>
+<td>A name's id issued again under a read or write of that name (a GET or HEAD answering another object's bytes, size or ETag; an overwrite landing on another object; an error about another object reported under the name)</td>
+<td>every name-addressed read takes its generation from one lookup that restarts from the name and answers only once the name is confirmed to bind the root it read: by a second read of both for a root naming chunks or a segment group, by a commit carrying only those two preconditions for an empty object, whose bytes can repeat; an overwrite requires the name's entry, as read, in its own commit; a GET, HEAD or PUT reports an error or refusal about what the id held only once one commit shows the name bound it, otherwise the read restarts and the PUT loses as a conflict, and a check that cannot be made reports its own failure; not yet covered: the object listing (#1244), and the errors DELETE and CompleteMultipartUpload raise about the record at the name's id (their commits do require the name's entry)</td>
+<td>section 6.2, step 2 (#1246)</td>
+</tr>
+<tr>
 <td>Stolen disk / compromised D server reads data</td>
 <td>ciphertext-only at rest; per-tenant envelope encryption; key never leaves the KMS</td>
 <td>ADR-0021</td>
@@ -383,6 +388,12 @@ section 13; &quot;DST&quot; is Tier 0, the correctness authority.</p>
 <td>namespace + crypto + quota + rate isolation tests</td>
 <td>0–1</td>
 <td>M2 → M4</td>
+</tr>
+<tr>
+<td>A name's id issued again under a read or write of that name</td>
+<td>a store wrapper issues the id again between the lookup's reads (once; twice, so the name's entry reads back byte-equal; on every read; mid segment resolve; an empty object written back byte for byte; the name bound again before a GET or PUT can check an error or finding about what it read; the binding check itself failing) and no GET, HEAD or PUT of the name answers, overwrites or reports on the other object (<code>name_binding_across_id_reuse</code>); seeded DST races named reads and overwrites against a churner issuing the id again, and the pre-#1246 by-id composition reaches the other object on the same seeds (<code>wyrd-dst</code> <code>concurrency</code>)</td>
+<td>0</td>
+<td>M4</td>
 </tr>
 <tr>
 <td>Internal service spoofing</td>
