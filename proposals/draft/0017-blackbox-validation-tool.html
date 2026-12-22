@@ -277,8 +277,8 @@ is the day you want to hear about it, not the day you find the empty objects.</p
 </tr>
 <tr>
 <td><code>CopyObject</code></td>
-<td><code>unsupported(#766)</code></td>
-<td>rejected at <code>lib.rs:1730</code>; <a href="https://github.com/getwyrd/wyrd/issues/504">#504</a> closed the <em>reject</em>, <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> is the feature</td>
+<td><code>supported, not checked (#735)</code></td>
+<td>served since <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a>, up to the single-PUT ceiling; until then rejected, which is what <a href="https://github.com/getwyrd/wyrd/issues/504">#504</a> closed. Its check in the tool is <a href="https://github.com/getwyrd/wyrd/issues/735">#735</a>'s</td>
 </tr>
 <tr>
 <td><code>CreateMultipartUpload</code></td>
@@ -345,7 +345,7 @@ is the day you want to hear about it, not the day you find the empty objects.</p
 <tr>
 <td><code>mv</code></td>
 <td><code>CopyObject</code> + <code>DeleteObject</code></td>
-<td><strong>blocked on <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a></strong></td>
+<td>served since <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> below aws-cli's 8 MiB multipart threshold; from there on <strong>blocked on <code>UploadPartCopy</code>, <a href="https://github.com/getwyrd/wyrd/issues/1284">#1284</a></strong>, and on the tag read the cli makes before it</td>
 </tr>
 <tr>
 <td><code>rb</code></td>
@@ -356,9 +356,13 @@ is the day you want to hear about it, not the day you find the empty objects.</p
 </table>
 <p>Two operations the Alpha bar names in everyday terms map onto gaps, and the matrix is where
 that becomes visible rather than surprising. <strong>&quot;Rename&quot; is not an S3 operation</strong> — it is
-copy-then-delete, so <code>mv</code> cannot work until <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> lands. <a href="https://github.com/getwyrd/wyrd/issues/504">#504</a> closed the
-<em>safety</em> half (stop the silent overwrite); the implementation was never filed until this review
-found the gap, so an earlier revision of this proposal named a closed issue as a live blocker.
+copy-then-delete, so <code>mv</code> could not work until <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> served <code>CopyObject</code>. <a href="https://github.com/getwyrd/wyrd/issues/504">#504</a> had
+closed the <em>safety</em> half (stop the silent overwrite); the implementation was never filed until this
+review found the gap, so an earlier revision of this proposal named a closed issue as a live
+blocker. <code>mv</code> works now for an object under 8 MiB. From there on aws-cli copies in parts unless its
+<code>multipart_threshold</code> is raised: it reads the source's tags (<code>GetObjectTagging</code>), then sends
+<code>UploadPartCopy</code> (<a href="https://github.com/getwyrd/wyrd/issues/1284">#1284</a>), and both are still refused <code>501</code>. A refused <code>mv</code> leaves the
+source where it was.
 <strong>&quot;Directory removal&quot; is not one either</strong> — it is list-then-bulk-delete, and both halves are
 built, so <code>rm --recursive</code> works today.</p>
 <p><strong>Negative authentication vectors</strong> — bad signature, wrong region scope, expired timestamp,
@@ -959,8 +963,11 @@ would fail the run before its verdict was trusted.&quot;</p>
 that <code>unexpected-support</code> cannot be tested against a plain MinIO backend: MinIO genuinely
 <em>implements</em> the operations Wyrd marks unsupported, and §14's reference profile expects exactly
 those successes — so a real success proves nothing about detecting an unexpected one. That fixture
-therefore runs MinIO under the <strong>Wyrd</strong> profile, where <code>CopyObject</code> succeeding is a declared
-failure. The proxy is not needed for it; the profile mismatch is the fixture.</p>
+therefore runs MinIO under a <strong>Wyrd</strong> profile that declares an operation MinIO serves
+<code>unsupported</code>, where its success is a declared failure. The proxy is not needed for it; the
+profile mismatch is the fixture. <code>CopyObject</code> was that operation until <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> served it, and
+it was the last: no shipped profile declares an <code>unsupported</code> row now, so the fixture needs a
+profile of its own that does.</p>
 <p><strong>It gates the build, not each run.</strong> An earlier revision said the fixture set &quot;executes before
 every live run, including the Alpha gating run&quot;. That is incompatible with keeping the fixtures
 dev-only: a hand-run Hetzner execution has no launcher, and an operator's installed binary has
@@ -1168,9 +1175,10 @@ known-open set, and that set is named in the verdict. When #491 closes, the entr
 and the criterion tightens automatically.</p>
 </li>
 <li>
-<p>The matrix asserts every <code>unsupported</code> row's declared status and error code — including
-<a href="https://github.com/getwyrd/wyrd/issues/504">#504</a>'s <code>CopyObject</code> rejection, a standing regression guard against the
-silent-overwrite class — and the auth-negative vectors under <code>smoke</code>.</p>
+<p>The matrix asserts every <code>unsupported</code> row's declared status and error code, and the
+auth-negative vectors under <code>smoke</code>. <a href="https://github.com/getwyrd/wyrd/issues/504">#504</a>'s <code>CopyObject</code> rejection was the row that
+guarded against the silent-overwrite class; since <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> serves the copy, that guard is
+the check of its bytes <a href="https://github.com/getwyrd/wyrd/issues/735">#735</a> adds.</p>
 </li>
 <li>
 <p><strong>The §14 self-check passes</strong>: <code>smoke</code> is clean against MinIO under the reference profile,
