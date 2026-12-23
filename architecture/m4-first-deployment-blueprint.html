@@ -308,7 +308,13 @@ store call.
 One interleaving is left open: after the counter is damaged, a writer handed the same id
 earlier can create and delete it between the allocator's obligation read and its commit; the
 reused object's own retirement then answers <code>Conflict</code> until the custodian drains the old
-obligation, and nothing is lost (#1249).</li>
+obligation, and nothing is lost (#1249).
+<strong>A counter the store refuses to return is the one that is not repaired (#1280).</strong> A store may
+refuse a value past its value ceiling (100,000 bytes), and then there are no bytes for the
+compare-and-set to require. The gateway still starts and serves what is stored: startup names
+the counter on the recovery audit log (<code>outcome</code> <code>left-in-place-refused-by-the-store</code>) and
+leaves it as it is. But every operation that needs a new inode id then fails with the store's
+error, on every gateway, until an operator repairs that key.</li>
 <li><strong>Custodian — co-locate with a gateway or a small dedicated server</strong>; stateless. Run
 <strong>one</strong> against a distributed metadata store — cross-host single-active fencing is not
 enforced yet (#365; see B.5).</li>
