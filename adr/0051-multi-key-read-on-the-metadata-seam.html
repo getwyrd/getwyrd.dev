@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0051. A multi-key read at one read version on the `MetadataStore` seam (`get_many`); no range precondition — Wyrd</title>
+<meta name="description" content="MetadataStore is a narrow key/value seam: get, scan, scanpage, and one atomic">
+<meta property="og:title" content="0051. A multi-key read at one read version on the `MetadataStore` seam (`get_many`); no range precondition — Wyrd">
+<meta property="og:description" content="MetadataStore is a narrow key/value seam: get, scan, scanpage, and one atomic">
+<meta property="og:type" content="article">
+<meta property="og:image" content="https://getwyrd.dev/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Wyrd — distributed file storage with atomic writes">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Spectral:wght@300;400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#211e1a">
+</head>
+<body>
+
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand"><a href="/"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><polygon class="lz-outer" points="24,3 45,24 24,45 3,24"/><polygon class="lz-inner" points="24,14 34,24 24,34 14,24"/></svg>Wyrd</a></div>
+    <nav class="topnav" aria-label="primary">
+      <a href="https://github.com/getwyrd/.github/blob/main/GOVERNANCE.md">governance</a>
+      <a href="/architecture/">architecture</a>
+      <a href="/adr/">decisions</a>
+      <a href="https://github.com/getwyrd/wyrd">github</a>
+    </nav>
+  </header>
+</div>
+
+<!-- DOC_HEADER: doc-class + optional status/meta line. render_site.py emits the
+     whole block, or nothing when there is neither a class label nor meta. -->
+<div class="wrap">
+  <header class="doc-header">
+    <p class="doc-class">Architecture Decision Record</p>
+    <p class="doc-meta">Status: Proposed · 26.12.2026 11:39</p>
+  </header>
+</div>
+
+<div class="wrap">
+  <main>
+    <!-- CONTENT: rendered Markdown body (includes its own <h1>). -->
+    <article class="prose">
+<h1>0051. A multi-key read at one read version on the <code>MetadataStore</code> seam (<code>get_many</code>); no range precondition</h1>
+<h2>Context</h2>
+<p><code>MetadataStore</code> is a narrow key/value seam: <code>get</code>, <code>scan</code>, <code>scan_page</code>, and one atomic
+<code>commit</code> of a <code>WriteBatch</code> guarded by single-key preconditions. It is narrow on purpose
+(ADR-0008, carried forward by ADR-0042), so that a backend swap is a composition change
+(ADR-0010, ADR-0016). Issue #1329
+asks whether two additions belong on it: a read of several keys at one read version, and a
+precondition that a key range is empty.</p>
+<p>What is true whatever we decide:</p>
+<ul>
+<li><strong>Each <code>get</code> is its own read version.</strong> On FoundationDB it is its own transaction, on
+TiKV its own timestamp, on redb its own read transaction. Two keys read by two calls are
+never known to have held together.</li>
+<li><strong>Callers already need &quot;these keys, at one instant&quot;, and build it by hand.</strong> A read by
+name (<code>resolve_named</code> in <code>crates/core/src/metadata/resolve.rs</code>) reads the dirent, then
+the root its id names, then reads both again to confirm the name still bound that root.
+That is five store calls for a GET of a flat object, counting the bucket check. Where a
+re-read cannot settle it (an empty object's root can come back byte for byte),
+<code>NamePin::binds</code> sends a commit that carries two preconditions and writes nothing, and
+reads <code>Committed</code> as &quot;both held together&quot;. That costs a serialized write transaction on
+redb and two locking reads on TiKV, to learn something a read could answer.</li>
+<li><strong>Independent point reads run in loops.</strong> The lease guards before a publishing commit
+are one <code>get</code> per chunk (<code>live_lease_guards</code>), and a listing reads one inode per dirent
+(#1328). Issuing them concurrently (#1334) fixes the latency. It still costs one
+transaction per key and yields no common instant.</li>
+<li><strong>One caller wants a range precondition.</strong> The inode allocator must not issue an id that
+has an outstanding <code>retire:bytes:g:&lt;id&gt;:</code> obligation. It reads that range just before
+its claim commit, because a precondition cannot pin a range (#1249). The cost of the gap
+is a temporary <code>Conflict</code> on a later retirement, reachable only after the allocation
+counter has been damaged. No data is lost.</li>
+<li><strong>The backends differ on ranges, not on multi-key reads.</strong> All three read many keys at
+one version natively: FoundationDB within one transaction, TiKV with <code>batch_get</code> on one
+snapshot, redb within one read transaction. A range that conflicts with a concurrent
+insert is different. FoundationDB has it (a read-conflict range) and redb gets it for
+free from its single writer. TiKV has not: it gives snapshot isolation with locks on
+keys only (<code>get_for_update</code>, <code>lock_keys</code>), so an insert under a range that a transaction
+found empty goes undetected. ADR-0042 keeps TiKV as the ranked fallback, and the shared
+conformance suite runs on it.</li>
+<li><strong>The seam is implemented about 180 times</strong> in the workspace: three production backends,
+two simulated ones in <code>crates/dst</code>, and test doubles. About 80 files read
+<code>batch.preconditions</code> directly, and many doubles apply a batch by walking that list.</li>
+</ul>
+<h2>Decision</h2>
+<h3>1. We will add <code>get_many</code>: a read of several keys at one read version</h3>
+<pre><code class="language-rust">async fn get_many(&amp;self, keys: &amp;[&amp;[u8]]) -&gt; Result&lt;Vec&lt;Option&lt;Bytes&gt;&gt;&gt;;
+</code></pre>
+<p>The contract, as numbered clauses for the conformance suite:</p>
+<ol>
+<li><strong>Positional.</strong> The answer has one entry per key asked, in the order asked. A key asked
+twice is answered twice, identically. An empty request answers an empty <code>Vec</code>.</li>
+<li><strong>One cut.</strong> Every entry reflects the same instant of committed state, and that instant
+is no earlier than the call's start: nothing committed before the call is missed
+(contract clause 4 of the trait). A batch that writes several of the keys is seen
+whole or not at all.</li>
+<li><strong>Bounded, never truncated.</strong> A request for more than <code>GET_MANY_CAP</code> keys fails with a
+typed error. It is not clamped: a clamped answer would silently leave keys out.
+<code>GET_MANY_CAP</code> is 1,000, one S3 listing page. A caller with more keys sends several
+requests and gets one cut per request, not one across them.</li>
+<li><strong>Value ceiling.</strong> A value over <code>MAX_VALUE_BYTES</code> fails the call with
+<code>ValueCeilingExceeded</code>, as a scan does: <code>oversized</code> names each such key, <code>admissible</code>
+carries the rows of the other keys that are present, and <code>next</code> is <code>None</code>.</li>
+<li><strong>Whole or <code>Err</code>.</strong> A retryable store error restarts the whole read at a fresh version,
+inside the backend's existing attempt budget and deadline. Entries from two versions
+are never mixed, and no partial answer is returned.</li>
+<li><strong>A read, not a guard.</strong> <code>get_many</code> registers nothing for conflict detection. A caller
+that acts on what it read still guards its batch with preconditions; correctness stays
+with the in-commit re-check (contract clause 2).</li>
+</ol>
+<p><strong>It is a required method with no default body</strong>, as <code>scan_page</code> is. A default that loops
+over <code>get</code> compiles everywhere and breaks clause 2, and a single-threaded test cannot
+reliably catch that. Test doubles that need only <em>a</em> body call a <code>wyrd-testkit</code> helper
+that loops over the double's own <code>get</code>, so a double that injects a race at <code>get</code> keeps
+injecting it. The production backends take <code>wyrd-testkit</code> as a dev-dependency only, so
+they cannot name the helper.</p>
+<p>How each backend meets it:</p>
+<table>
+<thead>
+<tr>
+<th>Backend</th>
+<th>Mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FoundationDB</td>
+<td>One transaction: all <code>get</code>s issued together and awaited together, so one read version and one round of requests.</td>
+</tr>
+<tr>
+<td>TiKV</td>
+<td>One snapshot at one timestamp, <code>batch_get</code>; the pairs it returns are mapped back to positions, absent keys to <code>None</code>.</td>
+</tr>
+<tr>
+<td>redb</td>
+<td>One read transaction.</td>
+</tr>
+<tr>
+<td>Simulated FoundationDB and TiKV</td>
+<td>The network hop a <code>get</code> takes, once, then every key read under the model's one lock, with the same in-flight settling a <code>get</code> does.</td>
+</tr>
+</tbody>
+</table>
+<h3>2. We will not add a range precondition</h3>
+<p>The seam keeps single-key preconditions. Three reasons:</p>
+<ul>
+<li><strong>TiKV cannot implement it.</strong> A clause one of the shipped backends cannot meet either
+removes that backend from the conformance suite or splits callers into two code paths.
+ADR-0042 retained TiKV as the fallback so that falling back is a decision already
+reasoned. Emulating a range lock inside the TiKV backend would need a guard key that
+every writer under the range also takes, and TiKV's locks are exclusive, so that guard
+would serialize those writers.</li>
+<li><strong>One consumer, and a minor one.</strong> #1249 is the only caller, and its cost is a temporary
+refusal after counter damage. DeleteBucket's emptiness check looks like a second, but it
+is not: ADR-0046 settled it with a deletion fence, and a bucket is empty only when no
+<code>Open</code> or <code>Completing</code> upload session exists in it, which is a condition on values, not
+on a key range.</li>
+<li><strong>The change is wide.</strong> <code>Precondition</code> would have to become an enum, touching about 80
+files, or gain a sibling list that every hand-rolled <code>commit</code> in a test double would
+ignore without failing.</li>
+</ul>
+<p>#1249 is therefore closed in the metadata model, or accepted as documented. The model
+route is a guard on one key: retirement installs and the allocator's claim meet on a
+per-id key that the claim can <code>require_absent</code>. That is a persisted-format change, which
+ADR-0050 (Proposed) governs, and it belongs to #1249, not to this ADR.</p>
+<p><strong>What reopens this:</strong> a consumer whose only alternative is a hot guard key on a busy
+prefix (an atomic &quot;directory is empty&quot; for a POSIX gateway is the likely one), or a
+superseding decision that TiKV is no longer a conformance target. If reopened, the shape
+is <code>WriteBatch::require_prefix_absent(prefix)</code>, with <code>Precondition</code> as an enum so that
+every implementation must handle it; FoundationDB reads one key of the range non-snapshot
+inside the commit transaction, and redb checks the range inside its write transaction.</p>
+<h2>Alternatives considered</h2>
+<ul>
+<li><strong>Concurrent single <code>get</code>s and nothing else (#1334).</strong> Worth doing wherever keys are
+independent, and it needs no seam change. It gives no common instant, so the
+confirmation reads and <code>NamePin::binds</code> stay, and it costs one transaction per key.</li>
+<li><strong>A read view:</strong> a handle whose <code>get</code>, <code>scan</code> and <code>scan_page</code> all read at one version.
+It is more general, because reads that depend on each other (dirent, then root, then
+segments) would share one instant and the name-binding confirmation would disappear.
+Rejected for now. A view has a lifetime that must be bounded (FoundationDB ends a
+transaction after five seconds), it is a second trait across the same 180
+implementations, and the simulated stores would have to keep versions. <code>get_many</code>
+removes most of the same store calls and does not rule a view out later.</li>
+<li><strong>Interactive read-write transactions.</strong> Rejected. They would move conflict handling,
+retries and unknown-result commits out of the one commit point into every caller.</li>
+<li><strong>Keep precondition-only commits as the multi-key check.</strong> The status quo for
+<code>NamePin::binds</code>. It checks bytes the caller already holds; it cannot read. It is a
+write transaction on redb and takes locks on TiKV.</li>
+<li><strong>Point keys and a range page in one call.</strong> It would put a segmented map's root and its
+segment range in one cut. Deferred: the existing rule (the root moves first, and one
+re-read settles it) already covers that case, and <code>get_many</code> shortens the re-read.</li>
+</ul>
+<h2>Consequences</h2>
+<p><strong>Store calls saved,</strong> counted from the code and not measured:</p>
+<table>
+<thead>
+<tr>
+<th>Caller</th>
+<th>Today</th>
+<th>With <code>get_many</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET or HEAD by name, flat map</td>
+<td>bucket, dirent, root, then two confirming reads (or one precondition-only commit for an empty object)</td>
+<td><code>[bucket, dirent]</code>, then <code>[dirent, root]</code>: two calls, and the second is the confirmation</td>
+</tr>
+<tr>
+<td>The same, segmented map</td>
+<td>the above, plus the range pages and a root re-read</td>
+<td>the range pages, then one <code>[dirent, root]</code> call that serves as both re-reads</td>
+</tr>
+<tr>
+<td>Lease guards before a publishing commit</td>
+<td>one <code>get</code> per chunk</td>
+<td>one call per 1,000 chunks</td>
+</tr>
+<tr>
+<td>ListObjects page (#1328)</td>
+<td>one <code>get</code> per dirent</td>
+<td>one call per page</td>
+</tr>
+<tr>
+<td><code>NamePin::binds</code></td>
+<td>a commit that writes nothing</td>
+<td>a read</td>
+</tr>
+</tbody>
+</table>
+<p>A read by name also gets simpler, not only shorter. Dirent and root seen at one instant
+need no argument about whether a root's bytes can come back, so the separate path for
+empty objects goes away.</p>
+<p><strong>Work this creates,</strong> each its own issue and pull request:</p>
+<ol>
+<li>The method, the testkit helper, and a body in every implementation. Mechanical, but it
+touches about 180 <code>impl</code> blocks, as <code>scan_page</code> did.</li>
+<li>Conformance clauses for the six points above, run on every backend and both simulated
+stores, with a deliberately wrong store for each clause in
+<code>crates/metadata-conformance/tests/</code> that shows the clause can fail. The one-cut clause
+moves a token between two keys in one batch while a reader calls <code>get_many</code>; the reader
+must see the token at exactly one key. On redb that passes trivially, as the scan-cut
+clause does. Its weight is on the simulated stores and the live clusters.</li>
+<li>Callers move one at a time: the name resolver, the lease guards, the listing. Each
+move that changes a read's interleaving needs seeded DST coverage.</li>
+<li>The trait's contract prose gains the clauses, and the living architecture overview
+changes with the code, not with this ADR.</li>
+</ol>
+<p><strong>What it commits us to.</strong> Every future backend must read many keys at one version. redb
+and the three finalists of ADR-0042 all can. Removing the method later is as mechanical as
+adding it.</p>
+<p><strong>What stays as it is.</strong> The commit point is still the only place a race is decided. TiKV
+remains a full conformance target. The deletion fence of ADR-0046 is untouched.</p>
+<p><strong>What stays open elsewhere.</strong> #1249 keeps its gap until the model closes it, and the
+<code>// deferred: #1249</code> marker in the allocator stays until then.</p>
+
+    </article>
+  </main>
+</div>
+
+<div class="wrap">
+  <footer>
+    <div class="foot-row">
+      <nav class="foot-links" aria-label="footer">
+        <a href="https://github.com/getwyrd/wyrd">github</a>
+        <a href="/architecture/">architecture</a>
+        <a href="/adr/">decisions</a>
+        <a href="/references.html">prior art</a>
+        <a href="/name.html">the name</a>
+      </nav>
+      <div class="foot-meta">Apache-2.0 · built in Rust</div>
+    </div>
+  </footer>
+</div>
+
+<!-- SCRIPTS: render_site.py injects the Mermaid include only on pages that
+     contain a diagram; empty otherwise. -->
+
+</body>
+</html>

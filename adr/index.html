@@ -335,6 +335,11 @@ frontmatter, and both sides of every supersession agree. Run
 <td>Upgrade and metadata-migration policy: a store-wide format epoch (<code>meta:format</code>), expand → switch → contract across releases with a preflighted, reversible operator switch and a custodian backfill, metadata writers (gateways, custodian) fenced by an etcd keep-alive instead of a per-commit check, and engine upgrades (FoundationDB, redb) kept separate from format changes (#1134)</td>
 <td>Proposed</td>
 </tr>
+<tr>
+<td><a href="/adr/0051-multi-key-read-on-the-metadata-seam.html">0051</a></td>
+<td>A multi-key read at one read version on the <code>MetadataStore</code> seam (<code>get_many</code>): positional, one cut, capped at 1,000 keys, required with no default body; no range precondition, because TiKV cannot implement one and #1249 is its only caller</td>
+<td>Proposed</td>
+</tr>
 </tbody>
 </table>
 <h2>Why not ... ?</h2>
