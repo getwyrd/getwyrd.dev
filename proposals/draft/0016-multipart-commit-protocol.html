@@ -1727,7 +1727,11 @@ because it does not decode or the store refused to return it, so that the move c
 it. The record is written in the adoption CAS, carries the mark that CAS would have put, and
 is deleted in the one commit that leaves a mark at least as young at the position, by the
 mover itself or by a GC pass, or in the pre-mark of a move that takes the position again.
-Until then no arm of GC deletes the fragment: the resume arm of the next paragraph and the
+Beside a <code>reclaiming</code> mark, which only another writer can have put there since the swap requires
+the record absent, a GC pass alone deletes it, under that mark's exact bytes and once <code>G_orphan</code>
+has passed since the stamp the record carries (#1326): the next paragraph resumes such a mark
+with no second age test, and until then only the record says that a grace is owed.
+While it stands no arm of GC deletes the fragment: the resume arm of the next paragraph and the
 expired-lease arm, which commit nothing before they delete, read the record by its key first,
 and then the mark. An intent is therefore three operations, not two (<code>Intent::record</code>,
 <code>INTENT_BATCH</code>, <code>crates/custodian/src/gc.rs</code>), and the committed movers' CAS batch in decision

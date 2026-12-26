@@ -367,7 +367,7 @@ section 13; &quot;DST&quot; is Tier 0, the correctness authority.</p>
 </tr>
 <tr>
 <td>Premature GC</td>
-<td>custodian GC property test: referenced fragment never reclaimed; a fragment a move left under a mark nobody can read (undecodable, or refused by the store) keeps its whole reader grace, and goes after it, though another writer changes that mark, the move's pass stops between its commits or a GC pass overlaps them; a move that could leave no such evidence is not made, and no pass deletes a fragment that a move back has placed again under the default lease policy (<code>vacated_mark_settlement</code>; seeded in <code>wyrd-dst</code> <code>custodian</code>)</td>
+<td>custodian GC property test: referenced fragment never reclaimed; a fragment a move left under a mark nobody can read (undecodable, or refused by the store) keeps its whole reader grace, and goes after it, though another writer changes that mark (a <code>reclaiming</code> one put in its place ends no grace), the move's pass stops between its commits or a GC pass overlaps them; a move that could leave no such evidence is not made, and no pass deletes a fragment that a move back has placed again under the default lease policy (<code>vacated_mark_settlement</code>, <code>restored_reclaiming_mark</code>; seeded in <code>wyrd-dst</code> <code>custodian</code>)</td>
 <td>0</td>
 <td>M3</td>
 </tr>
