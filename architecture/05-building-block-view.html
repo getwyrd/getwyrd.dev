@@ -314,6 +314,24 @@ The actors are unchanged — this view re-cuts them by scope.</p>
 </tbody>
 </table>
 <p>A zone is the unit of atomicity and the unit of (intra-provider) federation.</p>
+<h4>Listing a D server</h4>
+<p>Garbage collection, the post-restore pass and retirement by chunk id each need the id of every fragment a D server holds. A D server sends that listing in <strong>pieces</strong>, each its own gRPC message, so what one message can hold does not decide whether a D server can be listed (#1327). <code>ListFragments</code> takes a <code>page_limit</code> and a cursor, <code>after</code>; it answers with ids in ascending order and, unless it has reached the end, the cursor to go on from, <code>next</code>. The client asks until an answer has no <code>next</code>. A piece holds at most 65,536 ids, and may hold none and still have a <code>next</code>. How old and new versions meet is in section 8.7.</p>
+<ul>
+<li><strong>Complete, or an error.</strong> A fragment held from the start of the listing to its end is in it exactly once. One added or deleted meanwhile may or may not be. If any piece fails, the whole call fails and returns no ids, because GC deletes the marks of positions that no listing reported. A piece that does not move past the cursor it was asked with, or holds more ids than were asked for, is a failure too.</li>
+<li><strong>One store.</strong> All the pieces of a listing read the same root directory. The filesystem store opens the directory its root path names and draws a random number for it, the <code>incarnation</code>, which the cursor carries. It refuses a cursor with any other number, and it refuses a piece if the path no longer names that directory when the piece is done. So a root that was removed, unmounted or replaced since the listing started fails it, whatever the new directory holds. A D server that was restarted refuses the cursor too. The error is a transient one, also when the swap made the reading itself fail, and the next listing starts afresh. Between those two looks at the path a piece is read through the open directory, not through the path, so a root that is swapped away and back in the meantime hides nothing. The check is about the directory, not what is in it: fragments deleted by hand from under the same root count as deleted.</li>
+<li><strong>One store, asked page by page.</strong> A caller can also take the pieces one at a time (<code>ChunkStore::list_fragments_page</code>). The gRPC client then passes the cursor on, so the D server makes the same checks. A fan-out over several D servers (<code>FanoutChunkStore</code>) can be listed whole but refuses to be listed in pieces, because a cursor names the contents of one store.</li>
+<li><strong>What this asks of the host.</strong> The store keeps the listed directory open, so once a D server has been listed, its disk cannot be unmounted (short of a lazy unmount) until the D server stops. It reads that directory through <code>/proc/self/fd</code>, so listing needs Linux with <code>/proc</code> mounted, as it is in a container or under systemd. Without it every listing is an error, never a short one.</li>
+<li><strong>Bounded work per piece.</strong> The filesystem store opens at most 65,536 chunk directories for one piece, and opens no more after 2 s, so a slow disk gives smaller pieces rather than requests that time out.</li>
+<li><strong>A busy D server.</strong> One that is over its admission limit rejects a request at once (section 8.9). The client asks again for that piece, up to eight times over 9.1 s, before it gives up on the listing.</li>
+<li><strong>Bounded time.</strong> One listing may take five minutes in all, over every piece and wait, and is an error past that. A program that embeds the client can change this (<code>GrpcChunkStore::with_listing_budget</code>); there is no CLI flag.</li>
+</ul>
+<p>Three limits remain, so a D server with enough chunks still cannot be listed:</p>
+<ul>
+<li>Each piece reads all the names in the store's root directory again to find the next chunks, and it must still fit the client's request timeout (10 s in the custodian).</li>
+<li>All the pieces together must fit the five minutes. On a slow disk a piece ends after 2 s of opening directories, so there the budget decides how many chunks can be listed.</li>
+<li>The caller holds the whole listing in memory (section 14.8).</li>
+</ul>
+<p>Where the first two lie depends on the disk and has not been measured (#1364).</p>
 <h4>The metadata model</h4>
 <p>Hierarchical: <strong>inode + dirent</strong>, not path-as-key.</p>
 <ul>
