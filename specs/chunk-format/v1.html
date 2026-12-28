@@ -146,6 +146,9 @@ understand. A reader that does not understand an extension MUST skip it (using
 solely because an extension is present, except where a set <code>flags</code> bit (e.g.
 encryption) means the reader cannot correctly return the payload — in which
 case it MUST refuse rather than return undecrypted or misinterpreted bytes.</li>
+<li>A fragment ends where its payload checksum ends. A reader MUST reject a
+fragment that has any bytes after its payload checksum: no checksum covers
+them.</li>
 <li>A v1 writer MUST write <code>flags = 0</code>, <code>encryption_scheme = 0</code>, and an empty
 extension (<code>header_length = 44</code>).</li>
 <li>The <code>ec_scheme_type</code>, <code>ec_k</code>, <code>ec_m</code>, and <code>ec_fragment_index</code> recorded here
