@@ -291,6 +291,11 @@ adversary, section 8.6).</p>
 <td>#1327, no ADR; section 5.2 (L4)</td>
 </tr>
 <tr>
+<td>One S3 listing request that holds the gateway and the metadata store for as long as a run of names with no published object lasts, or for the two store calls each of 1,000 large common prefixes takes</td>
+<td>a listing page reads at most 1,000 names at a time and holds only those, and one not settled in 60 seconds is an error, never a short page; not bounded: how many such requests a client sends, and a run too long to step over in that time hides the keys after it from a listing that has to cross it (a page of too many large prefixes is asked for again with a smaller <code>max-keys</code>)</td>
+<td>#1328, no ADR; section 5</td>
+</tr>
+<tr>
 <td>Treating coordination (etcd, L5) as a database</td>
 <td>architectural rule: nothing data-proportional in L5; sized in kilobytes</td>
 <td>section 11 (risks), ADR-0006</td>
@@ -391,6 +396,12 @@ section 13; &quot;DST&quot; is Tier 0, the correctness authority.</p>
 <tr>
 <td>Endless or short fragment listing</td>
 <td>a scripted D server that always advances, and one that sheds every request, each end the call at its budget as an error; a piece that repeats, goes back or is longer than asked for is refused (<code>wyrd-chunkstore-grpc</code> <code>client</code>); a store root swapped between two pieces or within one ends the listing as a transient error, whatever the new root holds, and one swapped away and back within a piece hides none of its fragments (<code>wyrd-chunkstore-fs</code> <code>conformance</code>); a root swapped between two pieces that a caller asks for one by one over a real connection is an error, and a fan-out refuses to be listed that way (<code>wyrd-chunkstore-grpc</code> <code>client</code>, <code>fanout</code>); seeded DST fails a later piece, or swaps the storage before it, and requires an error (<code>wyrd-dst</code> <code>network</code>)</td>
+<td>0</td>
+<td>M4</td>
+</tr>
+<tr>
+<td>Endless object listing</td>
+<td>over a paused clock, a page that steps over many names ends at its time bound as an error, whether each read is quick or one never ends, a page whose last read ends at the bound or past it is an error too, and one settled before it is answered exactly (<code>wyrd-server</code> <code>listing_page_reads_are_bounded</code>)</td>
 <td>0</td>
 <td>M4</td>
 </tr>
