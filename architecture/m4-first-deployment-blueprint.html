@@ -854,6 +854,52 @@ cannot collide with a stranded chunk, so a new file can never accidentally addre
 file's fragments.</p>
 </li>
 </ul>
+<h3>After a custodian rollback, or an older release leading</h3>
+<p><strong>Not a supported operation, and this step does not make it one.</strong> Until the first production
+release no older custodian may run on a store a newer one has written to: no rolling upgrade
+and no rollback (<a href="/architecture/08-crosscutting-concepts.html">§8.7</a>). If it happened all the same — a
+rollback, or a replica one release older took the custodian's place for a while — do this
+once the newer release is the only custodian again, before you trust its GC.</p>
+<p>What goes wrong: the newer custodian's <strong>orphan-identity cleanup</strong>
+(<a href="/architecture/06-runtime-view.html">§6.7</a>) walks the <code>orphan:</code> ledger once, writes
+<code>custodian:orphan-identity-marker</code>, and from then on walks nothing; GC reclaims marked
+fragments on the strength of that marker. An older custodian can leave stale <code>orphan:</code> records
+behind it — one on a position a record still names — which is the very thing the marker says
+is not there. Nothing notices: the marker is still valid when the newer custodian returns, so
+the cleanup does not walk again, and a later multipart completion that supersedes such a
+position lets GC reclaim the fragment inside the grace a reader is owed.</p>
+<p>The remedy is to make the marker invalid, so the cleanup walks the whole ledger again.
+<strong>No <code>wyrd</code> command deletes the marker.</strong> The supported way is the post-restore pass: every
+run of it opens a new restore-fence generation as its first write, and a marker is valid only
+under the generation it was written in.</p>
+<pre><code class="language-bash"># 1. STOP EVERY WRITER (gateways, and every custodian of either release). The pass reads
+#    absence as meaning something, exactly as after a restore (step 7 above).
+# 2. Run the post-restore pass with the NEWER release's binary, over the COMPLETE fleet:
+wyrd custodian --reconcile-after-restore --metadata-backend fdb \
+    --endpoints http://d0:50051,http://d1:50051,http://d2:50051 \
+    --ids 0,1,2 \
+    --failure-domains rack-a,rack-b,rack-c
+#    Treat its result as after a restore (step 7 above explains each bill it can print):
+#    repair what it names and re-run, until a run exits 0 and says
+#    &quot;restore-fence generation N COMPLETE&quot;. COMPLETE alone covers the uploads only.
+# 3. Start the newer custodian, then the gateways. Then run a scrub pass.
+</code></pre>
+<p>What it costs, and what it does not do:</p>
+<ul>
+<li><strong>Every multipart upload that is open or mid-Complete is fenced and torn down</strong>, as after a
+restore; clients start those uploads again.</li>
+<li><strong>Marked reclamation stops</strong> until the cleanup has walked the ledger again and one more
+grace window has passed (the audit log's <code>action=certified</code> line says when the new marker
+was written); space from deletes and overwrites is not given back in the meantime. It
+resumes on its own unless the walk meets a record it cannot judge: the cleanup names each
+one in the audit log and writes no marker until it is repaired or retired
+(<a href="/architecture/06-runtime-view.html">§6.7</a>).</li>
+<li><strong>It undoes nothing the older custodian already did.</strong> While the older binary led, its own
+GC did not consult the marker at all, and the newer one may have reclaimed on a stale record
+before you ran this. The scrub pass is how you learn whether a chunk lost fragments.</li>
+<li>It settles the marker only. Any other record the older custodian left in a state the newer
+one does not expect (§8.7 names the settlement record) is not repaired by this step.</li>
+</ul>
 <h3>Retention — configure it, or the destination fills</h3>
 <p>A continuous backup accumulates snapshots and mutation logs <strong>forever</strong>. Nothing expires by
 default, so a production backup without a retention policy eventually fills its destination
