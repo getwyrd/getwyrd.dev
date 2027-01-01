@@ -415,6 +415,70 @@
 </tbody>
 </table>
 <p>The escalation is deliberate: the expensive Tier-3 rig is not stood up until the cross-zone milestones genuinely require real WAN and real failure-domain independence, and even then only on demand.</p>
+<h3>13.5 The Alpha S3 gate</h3>
+<p>The 0.1 Alpha bar for the S3 front door is that <strong>stock aws-cli and boto3 work end to end</strong> for everyday object workflows (epic #513). The Alpha S3 gate is the measurement of that bar (#512), and one command runs it:</p>
+<pre><code class="language-sh">cargo xtask s3-client-conformance
+</code></pre>
+<p>It brings up the canonical single-zone stack (<code>deploy/small-multi-node-fdb/</code>: FoundationDB, etcd, nine D servers, three custodians, three S3 gateways), runs the client matrix against the gateways from a container on the stack's network, tears the stack down, and exits non-zero when any case failed. The clients are pinned in the image the run builds (<code>deploy/s3-client-conformance/</code>: aws-cli v2 by version and installer hash, boto3 by a hash-locked <code>requirements.txt</code>, the base image by digest), so a run never depends on what the host has installed. In the ladder of 13.2 it is a Tier 1 leg: real processes over real sockets on one host.</p>
+<p><strong>The gate passes when every case passes, with both clients.</strong> The harness keeps no list of expected failures. The matrix covers:</p>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>With aws-cli</th>
+<th>With boto3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Buckets</td>
+<td><code>s3 mb</code>, <code>head-bucket</code>, <code>s3 ls</code>, <code>s3 rb</code> (refused while not empty, then <code>--force</code>)</td>
+<td><code>create_bucket</code>, <code>head_bucket</code>, <code>list_buckets</code>, <code>delete_bucket</code></td>
+</tr>
+<tr>
+<td>Objects</td>
+<td><code>s3 cp</code> up and down, <code>head-object</code>; an empty object; a key with spaces and non-ASCII characters</td>
+<td><code>put_object</code>, <code>head_object</code>, <code>get_object</code>; overwrite; an empty object; <code>Content-Type</code></td>
+</tr>
+<tr>
+<td>Listing</td>
+<td><code>list-objects-v2</code> and <code>list-objects</code> (v1): pages, prefix, delimiter; <code>s3 ls --recursive</code></td>
+<td>the two paginators, <code>StartAfter</code>, <code>Marker</code>, delimiter</td>
+</tr>
+<tr>
+<td>Copy</td>
+<td><code>s3 cp</code> between two keys under, at and over the 8 MiB multipart threshold</td>
+<td><code>copy_object</code>; the managed <code>copy</code> under and over the threshold</td>
+</tr>
+<tr>
+<td>Delete</td>
+<td><code>s3 rm</code>, <code>delete-objects</code>, <code>s3 rm --recursive</code></td>
+<td><code>delete_object</code>, <code>delete_objects</code> (also quiet)</td>
+</tr>
+<tr>
+<td>Multipart upload</td>
+<td>the default large <code>s3 cp</code> (8 MiB parts)</td>
+<td><code>upload_file</code> and <code>download_file</code> with multipart; the six verbs by hand, abort included</td>
+</tr>
+<tr>
+<td>Range and conditional GET</td>
+<td><code>get-object --range</code>, <code>--if-match</code>, <code>--if-none-match</code>, <code>--if-modified-since</code>, <code>--if-unmodified-since</code></td>
+<td>the same on <code>get_object</code> and <code>head_object</code></td>
+</tr>
+<tr>
+<td>Directory workflows</td>
+<td><code>s3 sync</code> up, down, unchanged and with <code>--delete</code>; <code>s3 mv</code> of a small and of a large object</td>
+<td>read through a second gateway what the first wrote</td>
+</tr>
+</tbody>
+</table>
+<p>Every round trip is compared by SHA-256. Every error case asserts the S3 error code, and with boto3 the HTTP status too: <code>NoSuchKey</code> and <code>NoSuchBucket</code> (<code>404</code>), <code>BucketAlreadyOwnedByYou</code> and <code>BucketNotEmpty</code> (<code>409</code>), <code>InvalidRange</code> (<code>416</code>), <code>PreconditionFailed</code> (<code>412</code>), <code>304</code>, <code>InvalidPart</code> (<code>400</code>), <code>NoSuchUpload</code> (<code>404</code>).</p>
+<p>Two groups of cases go past what a stock client sends or what a healthy stack shows:</p>
+<ul>
+<li><strong>The unsupported-operation denylist under percent-encoded names (#491).</strong> Requests signed by botocore and sent with one character of a subresource name percent-encoded (<code>PUT ?%74agging</code>, <code>?ac%6C</code>, <code>?version%49d=1</code>, and others, on object and bucket paths) must answer <code>501 NotImplemented</code> and leave the object as it was. The issue's own vector, <code>PUT ?part%4Eumber=1</code>, must be refused (<code>400 InvalidArgument</code> alone, <code>404 NoSuchUpload</code> beside an <code>uploadId</code>) and never carried out as a plain PUT.</li>
+<li><strong>An unrecoverable GET (#464).</strong> The run stops four of the nine D servers, which leaves every <code>rs(6,3)</code> chunk with five fragments, one short of <code>k</code>. A GET must then answer <code>503 ServiceUnavailable</code> with an S3 error body, never <code>200</code> and a cut stream, while HEAD and listing still answer. The run starts the D servers again and the object must read back byte-identical.</li>
+</ul>
+<p>The gate is not a PR check: it builds the <code>wyrd:fdb</code> image and stands up 21 containers. It runs nightly and on manual dispatch (<code>.github/workflows/s3-client-conformance.yml</code>), and before a release. It does not replace <code>wyrd-validate</code> (proposal 0017), which checks the front door's correctness against a model through <code>aws-sdk-s3</code>; this gate asks only whether the clients people already use work. Out of the Alpha bar, and so out of the matrix: ACLs, tagging, versioning, object lock, lifecycle, bucket policy, CORS, presigned URLs, storage classes and SSE headers (epic #513).</p>
 
     </article>
   </main>
