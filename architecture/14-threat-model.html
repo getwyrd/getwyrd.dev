@@ -222,7 +222,7 @@ adversary, section 8.6).</p>
 </tr>
 <tr>
 <td>Torn write / half-commit observable</td>
-<td>one linearizable commit point; pending-chunk ledger makes a failed write's chunks collectable, never half-visible</td>
+<td>one linearizable commit point; pending-chunk ledger makes a failed write's chunks collectable, never half-visible; one exception leaks storage and loses no data: a fragment that lands after the GC pass that retires its chunk's expired lease has listed the chunk's fragments is kept with no record naming it (§14.9, #1225)</td>
 <td>ADR-0015 (Q3)</td>
 </tr>
 <tr>
@@ -339,7 +339,7 @@ the conformance vectors (section 8.6). Representative cases:</p>
 <ul>
 <li>a fragment with a corrupted header checksum is rejected, before any header field is trusted (M0);</li>
 <li>a fragment with a flipped payload byte is rejected, and the chunk still reconstructs from <em>k</em> survivors (M1);</li>
-<li>a write interrupted at every step leaves either the old version or the new, never a hybrid, and its orphans are collected (M0, Q3);</li>
+<li>a write interrupted at every step leaves either the old version or the new, never a hybrid, and its orphans are collected, except a fragment that lands after the GC pass that retires its chunk's lease has listed the chunk's fragments, which the test allows as a leftover (§14.9, #1225) (M0, Q3);</li>
 <li>a referenced fragment is never reclaimed while a reader holds the old version (M3, Q3);</li>
 <li>a lease expired past the skew budget does not renew (M3, ADR-0024);</li>
 <li>a fragment offered under the wrong chunk id is rejected (M2);</li>
@@ -377,7 +377,7 @@ section 13; &quot;DST&quot; is Tier 0, the correctness authority.</p>
 </tr>
 <tr>
 <td>Torn write / atomicity</td>
-<td>commit-protocol property tests under fault injection (<code>wyrd-dst</code>)</td>
+<td>commit-protocol property tests under fault injection (<code>wyrd-dst</code>); the buffered-PUT leg beside GC (<code>crates/dst/tests/network.rs</code>) allows for a late fragment GC keeps unnamed and does not assert it is collected (§14.9, #1225)</td>
 <td>0</td>
 <td>M0</td>
 </tr>
@@ -521,6 +521,14 @@ path land with the networked tier (M2); only the on-disk reader is hardened toda
 <li><strong>CI security workflows</strong> — a CodeQL (Rust) static-analysis workflow and a coverage-guided
 fuzz target on <code>chunk_format::decode</code> are <em>planned</em> additions, alongside the existing
 <code>cargo-deny</code>, Dependabot, and <code>cargo-mutants</code> jobs; OSS-Fuzz / Scorecard enrolment is reserved.</li>
+<li><strong>A failed write's late fragment is not collected</strong> — §14.5 says the pending-chunk ledger
+makes a failed write's chunks collectable. One case is outside that: a fragment of a chunk whose
+own writes outlast its lease can land after a GC pass has listed the chunk's fragments. That
+pass reclaims the fragments its listing found and then retires the lease, so the late fragment,
+whether it lands before the lease is retired or after, is kept with no record naming it:
+<code>pending:</code> entries have no late-write bound yet (section 6.1). The effect is leaked storage, not lost or wrong
+data: the write published nothing. A writer that can stall its own fragment writes, or a slow
+D server, can repeat it. #1225 owns closing it.</li>
 <li><strong>Privacy threat modeling (LINDDUN)</strong> — a deeper privacy pass over metadata / PII is reserved,
 not built into this STRIDE pass.</li>
 </ul>
