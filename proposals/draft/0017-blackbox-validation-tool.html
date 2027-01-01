@@ -344,8 +344,8 @@ is the day you want to hear about it, not the day you find the empty objects.</p
 </tr>
 <tr>
 <td><code>mv</code></td>
-<td><code>CopyObject</code> + <code>DeleteObject</code></td>
-<td>served since <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> below aws-cli's 8 MiB multipart threshold; from there on <strong>blocked on <code>UploadPartCopy</code>, <a href="https://github.com/getwyrd/wyrd/issues/1284">#1284</a></strong>, and on the tag read the cli makes before it</td>
+<td><code>CopyObject</code> + <code>DeleteObject</code>; from aws-cli's 8 MiB multipart threshold on, <code>GetObjectTagging</code> + <code>UploadPartCopy</code></td>
+<td>served since <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> below the threshold and since <a href="https://github.com/getwyrd/wyrd/issues/1284">#1284</a> from there on</td>
 </tr>
 <tr>
 <td><code>rb</code></td>
@@ -359,10 +359,9 @@ that becomes visible rather than surprising. <strong>&quot;Rename&quot; is not a
 copy-then-delete, so <code>mv</code> could not work until <a href="https://github.com/getwyrd/wyrd/issues/766">#766</a> served <code>CopyObject</code>. <a href="https://github.com/getwyrd/wyrd/issues/504">#504</a> had
 closed the <em>safety</em> half (stop the silent overwrite); the implementation was never filed until this
 review found the gap, so an earlier revision of this proposal named a closed issue as a live
-blocker. <code>mv</code> works now for an object under 8 MiB. From there on aws-cli copies in parts unless its
-<code>multipart_threshold</code> is raised: it reads the source's tags (<code>GetObjectTagging</code>), then sends
-<code>UploadPartCopy</code> (<a href="https://github.com/getwyrd/wyrd/issues/1284">#1284</a>), and both are still refused <code>501</code>. A refused <code>mv</code> leaves the
-source where it was.
+blocker. From 8 MiB on aws-cli copies in parts unless its <code>multipart_threshold</code> is raised: it reads the
+source's tags (<code>GetObjectTagging</code>), then sends <code>UploadPartCopy</code>. <a href="https://github.com/getwyrd/wyrd/issues/1284">#1284</a> serves both, the
+tag read as a stub that answers the empty tag set, since object tagging is past the Alpha.
 <strong>&quot;Directory removal&quot; is not one either</strong> — it is list-then-bulk-delete, and both halves are
 built, so <code>rm --recursive</code> works today.</p>
 <p><strong>Negative authentication vectors</strong> — bad signature, wrong region scope, expired timestamp,
