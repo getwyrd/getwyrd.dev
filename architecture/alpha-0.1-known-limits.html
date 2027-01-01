@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0.1 Alpha — known limits — Wyrd</title>
+<meta name="description" content="Deployment shapes, machine counts and bring-up are in the">
+<meta property="og:title" content="0.1 Alpha — known limits — Wyrd">
+<meta property="og:description" content="Deployment shapes, machine counts and bring-up are in the">
+<meta property="og:type" content="article">
+<meta property="og:image" content="https://getwyrd.dev/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Wyrd — distributed file storage with atomic writes">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Spectral:wght@300;400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="/assets/style.css">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#211e1a">
+</head>
+<body>
+
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand"><a href="/"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><polygon class="lz-outer" points="24,3 45,24 24,45 3,24"/><polygon class="lz-inner" points="24,14 34,24 24,34 14,24"/></svg>Wyrd</a></div>
+    <nav class="topnav" aria-label="primary">
+      <a href="https://github.com/getwyrd/.github/blob/main/GOVERNANCE.md">governance</a>
+      <a href="/architecture/">architecture</a>
+      <a href="/adr/">decisions</a>
+      <a href="https://github.com/getwyrd/wyrd">github</a>
+    </nav>
+  </header>
+</div>
+
+<!-- DOC_HEADER: doc-class + optional status/meta line. render_site.py emits the
+     whole block, or nothing when there is neither a class label nor meta. -->
+<div class="wrap">
+  <header class="doc-header">
+    <p class="doc-class">Architecture</p>
+    <p class="doc-meta">Status: living · 01.01.2027 00:00</p>
+  </header>
+</div>
+
+<div class="wrap">
+  <main>
+    <!-- CONTENT: rendered Markdown body (includes its own <h1>). -->
+    <article class="prose">
+<h1>0.1 Alpha — known limits</h1>
+<blockquote>
+<p><strong>Read this before you size a test deployment.</strong> 0.1 Alpha exists to be tested. These limits of
+the current implementation are known and will not be fixed before the tag. A failure that
+matches one of them is the limit, not a new defect: name the issue given here when you report
+it. Everything else is worth a report.</p>
+<p>The list is checked against the open issues when a candidate or the release is tagged
+(<a href="https://github.com/getwyrd/wyrd/issues/1340">#1340</a>). Last checked: 2027-01-01, before
+<code>v0.1.0-rc.1</code>.</p>
+</blockquote>
+<p>Deployment shapes, machine counts and bring-up are in the
+<a href="/architecture/m4-first-deployment-blueprint.html">M4 first-deployment blueprint</a>; what the release is and is not
+is in its <em>honest scope statement</em>. This page is only the list of hard edges.</p>
+<h2>Availability</h2>
+<ul>
+<li><strong>One unreachable D server stops every write of object data.</strong> A PUT or a part upload needs
+every one of its <code>n</code> fragment writes acknowledged. Restarting or losing one D server of a
+nine-server RS(6,3) fleet therefore fails them all until that server is back. What writes no
+fragment still works: a delete, and a PUT of an empty object. A gateway that is already
+running keeps serving reads, and repair still tolerates <code>m</code> lost fragments.
+(<a href="https://github.com/getwyrd/wyrd/issues/1331">#1331</a>)</li>
+<li><strong>A gateway does not start while a D server in its <code>--endpoints</code> list is unreachable.</strong> It
+dials every endpoint at startup and exits if one dial fails, so a gateway restarted during
+such an outage serves nothing, reads included, though enough fragments survive. Do not
+restart a gateway while a D server is down. (Part of
+<a href="https://github.com/getwyrd/wyrd/issues/1331">#1331</a>'s outage behaviour; it has no issue of
+its own yet.)</li>
+</ul>
+<h2>Scale</h2>
+<ul>
+<li><strong>About one million objects per deployment.</strong> Past 2^20 (1,048,576) inode records the
+custodian's garbage collection, reconstruction, rebalance, backfill and post-restore passes
+fail on every run. Nothing is deleted wrongly, but lost fragments are no longer repaired and
+no space is reclaimed. (<a href="https://github.com/getwyrd/wyrd/issues/1337">#1337</a>)</li>
+<li><strong>How many fragments one D server can hold before it can no longer be listed is not
+measured.</strong> Garbage collection lists every D server on every pass, and a pass that cannot list
+one reclaims nothing. The limit of about 175,000 fragments per server that earlier builds had
+is gone: a listing now travels in pieces. What remains is that each piece reads the names in
+the store's root directory again and must finish inside a fixed timeout, so a large enough or
+slow enough disk still cannot be listed. If garbage collection stops on a large store, report
+the fragment count and the disk type.
+(<a href="https://github.com/getwyrd/wyrd/issues/1364">#1364</a>)</li>
+<li><strong>Chunk size at most 16 MiB.</strong> <code>wyrd s3 --chunk-size</code> accepts 1 MiB to 16 MiB and refuses
+to start with anything else. The chunk size also bounds an object: one PUT holds at most
+158 chunks, a multipart upload at most 80,896.
+(<a href="https://github.com/getwyrd/wyrd/issues/880">#880</a>)</li>
+</ul>
+<h2>Deployment</h2>
+<ul>
+<li><strong>The gateway's <code>--endpoints</code> list must name exactly <code>n</code> D servers, one per failure
+domain</strong> (nine for RS(6,3)). Fragment <code>i</code> of every chunk goes to the <code>i</code>-th endpoint, and
+nothing checks the list. With fewer endpoints two fragments of a chunk land on one server, so
+losing that server costs both: the blueprint's six-server shapes accept exactly this, and
+tolerate the loss of one server, not three. Endpoints past the <code>n</code>-th are never written to by
+a PUT.
+(<a href="https://github.com/getwyrd/wyrd/issues/1330">#1330</a>)</li>
+</ul>
+<h2>S3 listing</h2>
+<ul>
+<li><strong>A listing page that takes more than 60 seconds answers <code>500</code>.</strong> Two shapes of bucket can
+reach that on a slow metadata store, and a retry does the same. With a delimiter, each group
+of 32 or more keys costs two metadata calls, so very many such groups under one prefix add
+up: ask for a smaller <code>max-keys</code>. And a very long run of names with no published object is
+read and skipped whatever <code>max-keys</code> says: only a <code>prefix</code>
+or <code>start-after</code> beyond the run gets past it.
+(<a href="https://github.com/getwyrd/wyrd/issues/1426">#1426</a>)</li>
+</ul>
+<h2>No longer limits</h2>
+<p>Two limits named when this list was first drawn up were fixed before the first candidate:</p>
+<ul>
+<li>Garbage collection stopping at about 175,000 fragments per D server
+(<a href="https://github.com/getwyrd/wyrd/issues/1327">#1327</a>). What is left of it is the unmeasured
+limit under <em>Scale</em> above.</li>
+<li>Every ListObjects page reading the whole bucket, and a bucket past 2^20 keys not listing at
+all (<a href="https://github.com/getwyrd/wyrd/issues/1328">#1328</a>). A page now reads what it needs,
+not the bucket. What is left of it is the 60-second limit under <em>S3 listing</em> above.</li>
+</ul>
+<h2>For the release notes</h2>
+<p>Proposal 0018 puts a release's notes in its annotated tag. The section below is the text for the
+tag message of a 0.1 Alpha candidate and of <code>v0.1.0</code>. Check each line against its issue when
+tagging, drop a line whose issue has closed with no limit left, and change this page in the same
+step.</p>
+<pre><code class="language-text">Known limits
+
+0.1 Alpha is for testing. These limits are known and are not fixed in
+this release. A failure that matches one is not a new defect: name the
+issue when you report it.
+
+- One unreachable D server stops every write of object data. A PUT or a
+  part upload needs all n fragment writes acknowledged, so restarting or
+  losing one D server of a nine-server RS(6,3) fleet fails them until it
+  is back. Deletes still work, and a running gateway keeps serving
+  reads. A gateway does not start while one of its D servers is
+  unreachable, so do not restart one during such an outage. (#1331)
+- About one million objects per deployment. Past 2^20 inode records the
+  custodian's GC, reconstruction, rebalance, backfill and post-restore
+  passes fail on every run. Nothing is deleted wrongly, but lost
+  fragments are no longer repaired. (#1337)
+- The gateway's --endpoints list must name exactly n D servers, one per
+  failure domain. Fragment i goes to the i-th endpoint. Fewer endpoints
+  put two fragments of a chunk on one server; more are never written to
+  by a PUT. (#1330)
+- Chunk size at most 16 MiB. (#880)
+- How many fragments one D server can hold before garbage collection
+  can no longer list it is not measured. The earlier limit of about
+  175,000 fragments is gone. (#1364)
+- A ListObjects page that takes more than 60 seconds answers 500. A
+  delimiter over very many groups of 32 or more keys can reach that (a
+  smaller max-keys gets through), and so can a long run of names with
+  no published object (only a prefix or start-after beyond it does).
+  (#1426)
+
+The same list, with more detail:
+https://getwyrd.dev/architecture/alpha-0.1-known-limits.html
+</code></pre>
+
+    </article>
+  </main>
+</div>
+
+<div class="wrap">
+  <footer>
+    <div class="foot-row">
+      <nav class="foot-links" aria-label="footer">
+        <a href="https://github.com/getwyrd/wyrd">github</a>
+        <a href="/architecture/">architecture</a>
+        <a href="/adr/">decisions</a>
+        <a href="/references.html">prior art</a>
+        <a href="/name.html">the name</a>
+      </nav>
+      <div class="foot-meta">Apache-2.0 · built in Rust</div>
+    </div>
+  </footer>
+</div>
+
+<!-- SCRIPTS: render_site.py injects the Mermaid include only on pages that
+     contain a diagram; empty otherwise. -->
+
+</body>
+</html>

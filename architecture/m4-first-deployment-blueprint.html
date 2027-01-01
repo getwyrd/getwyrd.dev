@@ -931,10 +931,18 @@ stamped stable. Run it for
 data you have another copy of, or for a tier that can tolerate that maturity —
 not as the sole copy of anything you cannot lose.</p>
 </blockquote>
+<p>The hard edges of the 0.1 Alpha build itself — what stops writes, how many objects a
+deployment holds, what the gateway's <code>--endpoints</code> list must look like — are listed in
+<a href="/architecture/alpha-0.1-known-limits.html">0.1 Alpha — known limits</a>. <strong>Read it before you size a test
+deployment.</strong></p>
 <p>That sentence is not a weakness to hide; stating it plainly is what makes you
 trustworthy to the kind of early adopter who will give you real faults and become
 the operator-partner the project needs.</p>
 <h2>Sizing cheat-sheet</h2>
+<p>Size against <a href="/architecture/alpha-0.1-known-limits.html">0.1 Alpha — known limits</a> first: about one million
+objects per deployment, every D server up for a write to succeed, and fragments placed by
+position in the gateway's <code>--endpoints</code> list, so only a list of exactly <code>n</code> servers spreads a
+chunk one fragment per server.</p>
 <table>
 <thead>
 <tr>
